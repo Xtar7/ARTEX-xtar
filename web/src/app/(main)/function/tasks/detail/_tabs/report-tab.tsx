@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { CheckIcon, CopyIcon, FileTextIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, DownloadIcon, FileTextIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Markdown } from "@/components/markdown";
@@ -11,7 +11,18 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import { copyText } from "@/lib/utils";
 
-export function ReportTab({ taskId }: { taskId: string }) {
+// 文件名里不能出现路径分隔符和 Windows 保留字符，统一换成短横线。
+function safeFileStem(input: string): string {
+  const stem = input
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 80);
+  return stem || "report";
+}
+
+export function ReportTab({ taskId, taskName }: { taskId: string; taskName?: string }) {
   const [report, setReport] = React.useState<string>("");
   const [loading, setLoading] = React.useState(true);
   const [copied, setCopied] = React.useState(false);
@@ -47,6 +58,22 @@ export function ReportTab({ taskId }: { taskId: string }) {
     }
   }
 
+  // 直接把当前 Markdown 原文落成 .md 文件，不做任何渲染转换，保证内容与页面一致。
+  function download() {
+    if (!report) return;
+    const blob = new Blob([report], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `artex-report-${safeFileStem(taskName?.trim() || taskId)}-${stamp}.md`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    toast.success("报告已下载为 Markdown");
+  }
+
   let content: React.ReactNode;
   if (loading) {
     content = (
@@ -78,9 +105,14 @@ export function ReportTab({ taskId }: { taskId: string }) {
         </CardTitle>
         <div className="flex gap-2">
           {report && (
-            <Button size="sm" variant="outline" onClick={copy}>
-              {copied ? <CheckIcon /> : <CopyIcon />} 复制
-            </Button>
+            <>
+              <Button size="sm" variant="outline" onClick={copy}>
+                {copied ? <CheckIcon /> : <CopyIcon />} 复制
+              </Button>
+              <Button size="sm" variant="outline" onClick={download}>
+                <DownloadIcon /> 下载 .md
+              </Button>
+            </>
           )}
         </div>
       </CardHeader>

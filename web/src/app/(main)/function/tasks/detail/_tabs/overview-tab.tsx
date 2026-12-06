@@ -7,6 +7,7 @@ import {
   AlertTriangleIcon,
   BugIcon,
   CheckIcon,
+  ChevronDownIcon,
   ClockIcon,
   CoinsIcon,
   ListChecksIcon,
@@ -22,7 +23,8 @@ import {
 
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
@@ -40,6 +42,7 @@ import type {
   TaskNode,
   TaskScopeRow,
 } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 // 紧凑格式化 token 数（12345 → 12.3k，2000000 → 2M）。
 function fmtTokens(n: number): string {
@@ -103,6 +106,66 @@ function StatCard({
   );
 }
 
+// 长文本折叠：内容高度超过 collapsedHeight 时默认收起，给出展开/收起按钮。
+// 用 scrollHeight 量真实内容高度，避免按字符数猜断行（中英文混排差异很大）。
+function ClampText({
+  text,
+  collapsedHeight = 96,
+  emptyText = "—",
+}: {
+  text?: string;
+  collapsedHeight?: number;
+  emptyText?: string;
+}) {
+  const content = text?.trim() || emptyText;
+  const bodyRef = React.useRef<HTMLDivElement>(null);
+  const [overflows, setOverflows] = React.useState(false);
+  const [expanded, setExpanded] = React.useState(false);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a collapsed block keeps its clamped height, so ResizeObserver alone would miss text changes; re-measure on content change.
+  React.useEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const measure = () => setOverflows(el.scrollHeight > collapsedHeight + 8);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [content, collapsedHeight]);
+
+  const collapsed = overflows && !expanded;
+
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <div className="relative min-w-0">
+        <div
+          ref={bodyRef}
+          className="overflow-hidden text-sm break-words whitespace-pre-wrap"
+          style={collapsed ? { maxHeight: collapsedHeight } : undefined}
+        >
+          {content}
+        </div>
+        {collapsed && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-linear-to-t from-card to-transparent" />
+        )}
+      </div>
+      {overflows && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="text-muted-foreground hover:text-foreground h-6 self-start px-1 text-xs"
+          aria-expanded={!collapsed}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <ChevronDownIcon className={cn("size-3.5 transition-transform", !collapsed && "rotate-180")} />
+          {collapsed ? "展开" : "收起"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 export function OverviewTab({ taskId }: { taskId: string }) {
   const [task, setTask] = React.useState<Task | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
@@ -124,6 +187,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [scopeValueInput, setScopeValueInput] = React.useState("");
   const [scopeBusy, setScopeBusy] = React.useState(false);
   const [scopeErr, setScopeErr] = React.useState("");
+  // 测试范围卡片默认展开，范围条目多时可以整块收起。
+  const [scopeOpen, setScopeOpen] = React.useState(true);
   // 按模型的 token 用量（来自常开的 llm_usage 计量账本，逐次精确）。
   const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
   // 目标管理：目标列表 + 新增表单 + 行内编辑状态。
@@ -440,13 +505,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-w-0 flex-col gap-1.5">
             <div className="text-xs font-medium text-muted-foreground">描述</div>
-            <p className="text-sm whitespace-pre-wrap break-words">{task?.description?.trim() || "—"}</p>
+            <ClampText text={task?.description} />
           </div>
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-w-0 flex-col gap-1.5">
             <div className="text-xs font-medium text-muted-foreground">目标</div>
-            <p className="text-sm whitespace-pre-wrap break-words">{task?.goal?.trim() || "—"}</p>
+            <ClampText text={task?.goal} />
           </div>
         </CardContent>
       </Card>
@@ -805,92 +870,107 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
-      {/* 测试范围：覆盖度分母 + 授权边界，可手动增删。 */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldCheckIcon className="size-4 text-emerald-500" /> 测试范围
-            <span className="text-muted-foreground text-xs font-normal">
-              （覆盖度分母 + 授权边界，共 {scope.length} 条）
-            </span>
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          {/* 新增表单 */}
-          <div className="flex flex-wrap items-center gap-2">
-            <NativeSelect
-              size="sm"
-              value={scopeKind}
-              onChange={(e) => setScopeKind(e.target.value as TaskScopeRow["kind"])}
-            >
-              <NativeSelectOption value="root_domain">根域名</NativeSelectOption>
-              <NativeSelectOption value="subdomain">子域名</NativeSelectOption>
-              <NativeSelectOption value="ip">IP</NativeSelectOption>
-              <NativeSelectOption value="cidr">网段</NativeSelectOption>
-              <NativeSelectOption value="icp">ICP</NativeSelectOption>
-              <NativeSelectOption value="keyword">关键词</NativeSelectOption>
-              <NativeSelectOption value="company">公司</NativeSelectOption>
-            </NativeSelect>
-            <Input
-              className="h-7 w-56 text-sm"
-              placeholder={
-                scopeKind === "company"
-                  ? "公司名或 id"
-                  : scopeKind === "ip" || scopeKind === "cidr"
-                    ? "如 10.0.0.1 或 10.0.0.0/24"
-                    : scopeKind === "icp"
-                      ? "如 京ICP备12345678号-1"
-                      : scopeKind === "keyword"
-                        ? "如 企业名称关键词"
-                        : "如 example.com"
-              }
-              value={scopeValueInput}
-              onChange={(e) => setScopeValueInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void addScope();
-              }}
-              disabled={scopeBusy}
-            />
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={scopeBusy || !scopeValueInput.trim()}
-              onClick={() => void addScope()}
-            >
-              <PlusIcon className="size-3.5" /> 添加
-            </Button>
-            {scopeErr && <span className="text-xs text-red-500">{scopeErr}</span>}
-          </div>
-          {/* 范围列表 */}
-          {scope.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
-              {scope.map((row) => (
-                <div key={row.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                  <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
-                    {SCOPE_KIND_LABELS[row.kind]}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row)}</span>
-                  <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
-                  {row.task_id.toString() === taskId ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      onClick={() => void removeScope(row)}
-                    >
-                      <Trash2Icon className="size-3.5 text-red-500" />
-                    </Button>
-                  ) : (
-                    <span className="text-muted-foreground shrink-0 text-xs">继承</span>
-                  )}
-                </div>
-              ))}
+      {/* 测试范围：覆盖度分母 + 授权边界，可手动增删；条目多时整块可收起。 */}
+      <Collapsible open={scopeOpen} onOpenChange={setScopeOpen}>
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldCheckIcon className="size-4 text-emerald-500" /> 测试范围
+              <span className="text-muted-foreground text-xs font-normal">
+                （覆盖度分母 + 授权边界，共 {scope.length} 条）
+              </span>
+            </CardTitle>
+            <CardAction>
+              <CollapsibleTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground hover:text-foreground h-7 gap-1 px-2 text-xs"
+                  aria-expanded={scopeOpen}
+                >
+                  <ChevronDownIcon className={cn("size-3.5 transition-transform", !scopeOpen && "-rotate-90")} />
+                  {scopeOpen ? "收起" : "展开"}
+                </Button>
+              </CollapsibleTrigger>
+            </CardAction>
+          </CardHeader>
+          <CollapsibleContent className="flex flex-col gap-3 px-(--card-spacing)">
+            {/* 新增表单 */}
+            <div className="flex flex-wrap items-center gap-2">
+              <NativeSelect
+                size="sm"
+                value={scopeKind}
+                onChange={(e) => setScopeKind(e.target.value as TaskScopeRow["kind"])}
+              >
+                <NativeSelectOption value="root_domain">根域名</NativeSelectOption>
+                <NativeSelectOption value="subdomain">子域名</NativeSelectOption>
+                <NativeSelectOption value="ip">IP</NativeSelectOption>
+                <NativeSelectOption value="cidr">网段</NativeSelectOption>
+                <NativeSelectOption value="icp">ICP</NativeSelectOption>
+                <NativeSelectOption value="keyword">关键词</NativeSelectOption>
+                <NativeSelectOption value="company">公司</NativeSelectOption>
+              </NativeSelect>
+              <Input
+                className="h-7 w-56 text-sm"
+                placeholder={
+                  scopeKind === "company"
+                    ? "公司名或 id"
+                    : scopeKind === "ip" || scopeKind === "cidr"
+                      ? "如 10.0.0.1 或 10.0.0.0/24"
+                      : scopeKind === "icp"
+                        ? "如 京ICP备12345678号-1"
+                        : scopeKind === "keyword"
+                          ? "如 企业名称关键词"
+                          : "如 example.com"
+                }
+                value={scopeValueInput}
+                onChange={(e) => setScopeValueInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void addScope();
+                }}
+                disabled={scopeBusy}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={scopeBusy || !scopeValueInput.trim()}
+                onClick={() => void addScope()}
+              >
+                <PlusIcon className="size-3.5" /> 添加
+              </Button>
+              {scopeErr && <span className="text-xs text-red-500">{scopeErr}</span>}
             </div>
-          ) : (
-            <p className="text-muted-foreground text-sm">暂无测试范围，添加后可作为资产覆盖度的分母。</p>
-          )}
-        </CardContent>
-      </Card>
+            {/* 范围列表 */}
+            {scope.length > 0 ? (
+              <div className="flex flex-col gap-1.5">
+                {scope.map((row) => (
+                  <div key={row.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
+                    <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
+                      {SCOPE_KIND_LABELS[row.kind]}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row)}</span>
+                    <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
+                    {row.task_id.toString() === taskId ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5"
+                        onClick={() => void removeScope(row)}
+                      >
+                        <Trash2Icon className="size-3.5 text-red-500" />
+                      </Button>
+                    ) : (
+                      <span className="text-muted-foreground shrink-0 text-xs">继承</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-muted-foreground text-sm">暂无测试范围，添加后可作为资产覆盖度的分母。</p>
+            )}
+          </CollapsibleContent>
+        </Card>
+      </Collapsible>
       {/* Heartbeat */}
       <Card>
         <CardHeader>
