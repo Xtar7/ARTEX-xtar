@@ -1,0 +1,101 @@
+name: build-linux
+
+# 日常 CI：每次推送 / PR 都编译一遍 Linux 二进制，方便直接下载试用，
+# 也顺带验证前端静态导出与 Go 交叉编译没有坏掉。
+# 正式发版（打 v* tag）走 release.yml，那边还会额外出 macOS / Windows 包和 Docker 镜像。
+on:
+  push:
+    branches: ["main", "master"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "screenshots/**"
+  pull_request:
+    branches: ["main", "master"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "screenshots/**"
+  workflow_dispatch:
+
+# 同一分支的新提交直接取消上一次未完成的构建，省 runner 时间。
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ① 前端静态导出一次，供两个架构复用（Next.js 导出与目标架构无关）。
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: web
+      - run: npm run build:static
+        working-directory: web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/out
+          if-no-files-found: error
+          retention-days: 3
+
+  # ② 交叉编译 Linux amd64 / arm64，内嵌上一步的前端产物。
+  build:
+    needs: frontend
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, arm64]
+    env:
+      ARTEX_SKIP_FRONTEND: "1"
+      ARTEX_SKIP_NPM_CI: "1"
+      # UPX 自解压 ELF 在部分内核与安全策略下会崩，统一只用 linker 裁剪 + zip 压缩。
+      ARTEX_COMPRESS: "0"
+      ARTEX_PACKAGE: "1"
+      ARTEX_PACKAGE_DIR: dist
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: server/webui/dist
+      - name: Build linux/${{ matrix.goarch }}
+        # 版本号进 -ldflags 和 zip 文件名，PR 的 ref_name 形如 123/merge 带斜杠，
+        # 会变成非法路径，所以统一用 run_number + 短 SHA 拼一个安全版本串。
+        run: |
+          export ARTEX_BUILD_VERSION="ci-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:8}"
+          echo "ARTEX_BUILD_VERSION=$ARTEX_BUILD_VERSION" >> "$GITHUB_ENV"
+          ./build.sh --target "linux/${{ matrix.goarch }}"
+      - name: Smoke test (linux/amd64)
+        if: matrix.goarch == 'amd64'
+        run: |
+          dist/artex-linux-amd64/artex -h
+          file dist/artex-linux-amd64/artex
+      - name: Collect binary and checksums
+        run: |
+          mkdir -p out
+          cp "dist/artex-linux-${{ matrix.goarch }}/artex" "out/artex-linux-${{ matrix.goarch }}"
+          chmod +x "out/artex-linux-${{ matrix.goarch }}"
+          cp dist/*.zip out/ 2>/dev/null || true
+          sha256sum "out/artex-linux-${{ matrix.goarch }}" out/*.zip > out/SHA256SUMS
+          cat out/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: artex-linux-${{ matrix.goarch }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
