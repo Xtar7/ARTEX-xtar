@@ -69,7 +69,7 @@ jobs:
         with:
           name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
           path: "dist/*.zip"
-      # Linux 生二进制单独上传，供 docker job 复用（免在镜像里重编前端+Go）
+      # Linux 裸二进制单独留一份，方便不想解压 zip 的人直接取（镜像不走这条，见 docker job）
       - if: matrix.goos == 'linux'
         uses: actions/upload-artifact@v4
         with:
@@ -96,8 +96,9 @@ jobs:
             dist/SHA256SUMS
           generate_release_notes: true
 
-  # ④ 多架构镜像 → 推 GitHub Container Registry（复用 binaries 编好的 Linux 二进制，
-  #    镜像里只装工具 + 放二进制；arm64 仅需模拟 apt 层，构建快很多）。
+  # ④ 多架构镜像 → 推 GitHub Container Registry。
+  #    Dockerfile 是多阶段源码构建（前端导出 → Go 单二进制 → 运行层），
+  #    所以这里不需要复用 binaries 的产物，arm64 也只靠 buildx 交叉编译，不必全程跑 QEMU。
   #    用 GITHUB_TOKEN 认证，不需要额外注册任何镜像托管服务，也不用配 secret。
   #    想改推 Docker Hub：把 registry 换成 docker.io、images 换成 <账号>/artex，
   #    再补 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN 两个 secret 即可。
@@ -110,15 +111,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4 # 取 Dockerfile 与 skills/
-      - uses: actions/download-artifact@v4
-        with:
-          name: bin-linux-amd64
-          path: dist/amd64
-      - uses: actions/download-artifact@v4
-        with:
-          name: bin-linux-arm64
-          path: dist/arm64
+      - uses: actions/checkout@v4 # 取 Dockerfile、skills/ 与 norma/
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - name: Resolve image name
