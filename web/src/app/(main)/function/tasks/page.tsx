@@ -1180,11 +1180,12 @@ const TaskRow = React.memo(function TaskRow({
   selected: boolean;
   onSelectedChange: (id: string, checked: boolean) => void;
 }) {
+  const windowLit = task.window_active && task.status === "running";
   let runWindowTitle: string | undefined;
   if (task.run_window) {
     const lines = [`运行时段：${describeRunWindow(task.run_window)}`];
     if (task.window_active) {
-      lines.push("当前在时段内");
+      lines.push(windowLit ? "当前在时段内，任务运行中" : "当前在时段内，任务未运行");
     } else if (task.window_next_at) {
       lines.push(`下次开始：${new Date(task.window_next_at).toLocaleString("zh-CN", { hour12: false })}`);
     } else {
@@ -1238,7 +1239,7 @@ const TaskRow = React.memo(function TaskRow({
             <span
               className={cn(
                 "inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-xs",
-                task.window_active
+                windowLit
                   ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                   : "border-border bg-muted/40 text-muted-foreground",
               )}
