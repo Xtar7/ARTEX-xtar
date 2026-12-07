@@ -21,6 +21,7 @@ import {
   ArrowDownIcon,
   ArrowUpDownIcon,
   ArrowUpIcon,
+  CalendarClockIcon,
   ChevronRightIcon,
   EyeIcon,
   FolderInputIcon,
@@ -45,7 +46,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
-import { RunWindowEditor } from "@/components/run-window-editor";
+import { describeRunWindow, RunWindowEditor } from "@/components/run-window-editor";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
@@ -1179,6 +1180,26 @@ const TaskRow = React.memo(function TaskRow({
   selected: boolean;
   onSelectedChange: (id: string, checked: boolean) => void;
 }) {
+  let runWindowTitle: string | undefined;
+  if (task.run_window) {
+    const lines = [`运行时段：${describeRunWindow(task.run_window)}`];
+    if (task.window_active) {
+      lines.push("当前在时段内");
+    } else if (task.window_next_at) {
+      lines.push(`下次开始：${new Date(task.window_next_at).toLocaleString("zh-CN", { hour12: false })}`);
+    } else {
+      lines.push("当前不在时段内");
+    }
+    runWindowTitle = lines.join("\n");
+  }
+  const nextTime = task.window_next_at
+    ? new Date(task.window_next_at).toLocaleTimeString("zh-CN", {
+        hour12: false,
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "";
+
   return (
     <TableRow className="group border-border/60" data-state={selected ? "selected" : undefined}>
       <TableCell>
@@ -1211,7 +1232,23 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        <StatusBadge domain="task" value={task.status} dot />
+        <div className="flex items-center gap-1.5 whitespace-nowrap">
+          <StatusBadge domain="task" value={task.status} dot />
+          {task.run_window ? (
+            <span
+              className={cn(
+                "inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-xs",
+                task.window_active
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                  : "border-border bg-muted/40 text-muted-foreground",
+              )}
+              title={runWindowTitle}
+            >
+              <CalendarClockIcon className="size-3.5" />
+              {!task.window_active && nextTime ? <span className="tabular-nums">{nextTime}</span> : null}
+            </span>
+          ) : null}
+        </div>
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
         {typeof task.goals_total === "number" && task.goals_total > 0 ? (
