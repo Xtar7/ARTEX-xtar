@@ -66,7 +66,8 @@ export function ReportTab({ taskId, taskName }: { taskId: string; taskName?: str
     const stamp = new Date().toISOString().slice(0, 10);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `artex-report-${safeFileStem(taskName?.trim() || taskId)}-${stamp}.md`;
+    // artex-report-，这里删除掉了下载报告的前缀
+    link.download = `${safeFileStem(taskName?.trim() || taskId)}-${stamp}.md`;
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -85,7 +86,7 @@ export function ReportTab({ taskId, taskName }: { taskId: string; taskName?: str
   } else if (report) {
     content = (
       <div className="max-h-[60vh] overflow-auto rounded-md border bg-muted/20 p-4">
-        <Markdown text={report} />
+        <Markdown text={report} wrapCode />
       </div>
     );
   } else {

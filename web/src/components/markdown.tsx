@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -42,16 +43,27 @@ const components: Components = {
       <table className="w-full border-collapse text-xs" {...p} />
     </div>
   ),
-  th: ({ node, ...p }) => (
-    <th className="border border-border bg-muted/60 px-2 py-1 text-left font-medium" {...p} />
-  ),
+  th: ({ node, ...p }) => <th className="border border-border bg-muted/60 px-2 py-1 text-left font-medium" {...p} />,
   td: ({ node, ...p }) => <td className="border border-border px-2 py-1 align-top" {...p} />,
 };
 
-export function Markdown({ text }: { text: string }) {
+// 代码块换行版：报告里的 PoC 常是超长单行（curl、JSON、base64），
+// 默认 pre 是 nowrap + 横向滚动，读起来要来回拖。这里改成软换行，
+// 长串（无空格）用 break-words 兜底，避免撑破容器。
+const wrappedComponents: Components = {
+  ...components,
+  pre: ({ node, ...p }) => (
+    <pre
+      className="my-1.5 overflow-x-auto rounded-md bg-muted/70 p-2.5 text-xs leading-relaxed break-words whitespace-pre-wrap"
+      {...p}
+    />
+  ),
+};
+
+export function Markdown({ text, wrapCode = false }: { text: string; wrapCode?: boolean }) {
   return (
     <div className="min-w-0 space-y-1.5 text-sm [&>*:first-child]:mt-0">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={wrapCode ? wrappedComponents : components}>
         {text}
       </ReactMarkdown>
     </div>
