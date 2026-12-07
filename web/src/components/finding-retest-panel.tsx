@@ -6,6 +6,7 @@ import Link from "next/link";
 
 import { RotateCcwIcon } from "lucide-react";
 
+import { CopyButton } from "@/components/copy-button";
 import { FindingRetestDialog } from "@/components/finding-retest-dialog";
 import { Markdown } from "@/components/markdown";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -29,6 +30,17 @@ const verdictLabels = { reproduced: "仍可复现", fixed: "已修复", inconclu
 
 function active(r: FindingRetest) {
   return r.status === "pending" || r.status === "running";
+}
+
+// 把一条复测记录拼成可直接贴进报告的 Markdown：结论在前，证据在后。
+function retestCopyText(item: FindingRetest): string {
+  const verdict = item.status === "completed" && item.verdict ? verdictLabels[item.verdict] : statusLabels[item.status];
+  const blocks = [`## 复测 #${item.id} · ${verdict}`, `时间：${new Date(item.created_at).toLocaleString("zh-CN")}`];
+  if (item.summary) blocks.push("", "### 结论", item.summary);
+  if (item.notes) blocks.push("", "### 补充说明", item.notes);
+  if (item.evidence) blocks.push("", "### 复测证据", item.evidence);
+  if (item.error) blocks.push("", "### 错误", item.error);
+  return blocks.join("\n");
 }
 
 export function FindingRetestPanel({
@@ -123,48 +135,63 @@ export function FindingRetestPanel({
           </Empty>
         ) : null}
         {!error && items
-          ? items.map((item) => (
-              <div key={item.id} className="flex min-w-0 flex-col gap-2 rounded-lg border p-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge
-                    variant={item.status === "completed" && item.verdict === "reproduced" ? "destructive" : "secondary"}
-                  >
-                    {item.status === "completed" && item.verdict
-                      ? verdictLabels[item.verdict]
-                      : statusLabels[item.status]}
-                  </Badge>
-                  <span className="text-muted-foreground text-xs">
-                    #{item.id} · {new Date(item.created_at).toLocaleString("zh-CN")}
-                  </span>
-                  {item.conversation_id != null ? (
-                    <Button asChild variant="ghost" size="sm" className="ml-auto">
-                      <Link href={`/chat?c=${item.conversation_id}`}>查看会话</Link>
-                    </Button>
-                  ) : (
-                    <span className="text-muted-foreground text-xs">会话已删除</span>
-                  )}
-                </div>
-                {item.status === "completed" && item.summary ? (
-                  <p className="whitespace-pre-wrap break-words text-sm">{item.summary}</p>
-                ) : null}
-                {item.error ? (
-                  <p className="whitespace-pre-wrap break-words text-destructive text-sm">{item.error}</p>
-                ) : null}
-                {item.notes ? (
-                  <p className="whitespace-pre-wrap break-words text-muted-foreground text-xs">
-                    补充说明：{item.notes}
-                  </p>
-                ) : null}
-                {item.status === "completed" && item.evidence ? (
-                  <details className="min-w-0">
-                    <summary className="cursor-pointer text-sm">复测证据</summary>
-                    <div className="mt-3 overflow-x-auto">
-                      <Markdown text={item.evidence} />
+          ? items.map((item) => {
+              const copyable = Boolean(item.summary || item.notes || item.evidence || item.error);
+              return (
+                <div key={item.id} className="flex min-w-0 flex-col gap-2 rounded-lg border p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge
+                      variant={
+                        item.status === "completed" && item.verdict === "reproduced" ? "destructive" : "secondary"
+                      }
+                    >
+                      {item.status === "completed" && item.verdict
+                        ? verdictLabels[item.verdict]
+                        : statusLabels[item.status]}
+                    </Badge>
+                    <span className="text-muted-foreground text-xs">
+                      #{item.id} · {new Date(item.created_at).toLocaleString("zh-CN")}
+                    </span>
+                    <div className="ml-auto flex items-center gap-1">
+                      {copyable ? (
+                        <CopyButton
+                          text={retestCopyText(item)}
+                          successMessage="已复制复测记录"
+                          variant="ghost"
+                          className="text-muted-foreground hover:text-foreground h-7 px-2"
+                        />
+                      ) : null}
+                      {item.conversation_id != null ? (
+                        <Button asChild variant="ghost" size="sm" className="h-7 px-2">
+                          <Link href={`/chat?c=${item.conversation_id}`}>查看会话</Link>
+                        </Button>
+                      ) : (
+                        <span className="text-muted-foreground text-xs">会话已删除</span>
+                      )}
                     </div>
-                  </details>
-                ) : null}
-              </div>
-            ))
+                  </div>
+                  {item.status === "completed" && item.summary ? (
+                    <p className="whitespace-pre-wrap break-words text-sm">{item.summary}</p>
+                  ) : null}
+                  {item.error ? (
+                    <p className="whitespace-pre-wrap break-words text-destructive text-sm">{item.error}</p>
+                  ) : null}
+                  {item.notes ? (
+                    <p className="whitespace-pre-wrap break-words text-muted-foreground text-xs">
+                      补充说明：{item.notes}
+                    </p>
+                  ) : null}
+                  {item.status === "completed" && item.evidence ? (
+                    <details className="min-w-0">
+                      <summary className="cursor-pointer text-sm">复测证据</summary>
+                      <div className="mt-3 overflow-x-auto">
+                        <Markdown text={item.evidence} wrapCode />
+                      </div>
+                    </details>
+                  ) : null}
+                </div>
+              );
+            })
           : null}
       </CardContent>
       {open ? (

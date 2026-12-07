@@ -8,6 +8,7 @@ import { useSearchParams } from "next/navigation";
 import { ArrowLeftIcon, ArrowUpRightIcon, ShieldAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { ClampText } from "@/components/clamp-text";
 import { CopyButton } from "@/components/copy-button";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
@@ -165,17 +166,24 @@ function FindingDetailInner() {
             {/* 左栏 */}
             <div className="flex flex-col gap-4 lg:col-span-2">
               <Card>
-                <CardHeader>
+                <CardHeader className="flex-row items-center justify-between">
                   <CardTitle className="text-sm">摘要</CardTitle>
+                  {finding.summary && <CopyButton text={finding.summary} successMessage="已复制摘要" />}
                 </CardHeader>
                 <CardContent>
-                  <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || "（无摘要）"}</p>
+                  <ClampText
+                    text={finding.summary}
+                    emptyText="（无摘要）"
+                    collapsedHeight={120}
+                    className="leading-relaxed"
+                  />
                 </CardContent>
               </Card>
               <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
               <Card>
-                <CardHeader>
+                <CardHeader className="flex-row items-center justify-between">
                   <CardTitle className="text-sm">证据 / PoC</CardTitle>
+                  {finding.evidence && <CopyButton text={finding.evidence} successMessage="已复制 PoC" />}
                 </CardHeader>
                 <CardContent>
                   {finding.evidence ? (
@@ -207,7 +215,7 @@ function FindingDetailInner() {
                     </Alert>
                   ) : null}
                   {finding.report ? (
-                    <Markdown text={finding.report} />
+                    <Markdown text={finding.report} wrapCode />
                   ) : (
                     <p className="text-sm text-muted-foreground">暂无详细报告。</p>
                   )}
