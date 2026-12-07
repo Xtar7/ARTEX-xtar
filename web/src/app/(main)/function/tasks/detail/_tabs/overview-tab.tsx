@@ -6,6 +6,7 @@ import {
   ActivityIcon,
   AlertTriangleIcon,
   BugIcon,
+  CalendarClockIcon,
   CheckIcon,
   ClockIcon,
   CoinsIcon,
@@ -19,14 +20,25 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { ClampFade, ClampText, ExpandToggle } from "@/components/clamp-text";
+import { describeRunWindow, RunWindowEditor } from "@/components/run-window-editor";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
+import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import type {
@@ -39,8 +51,10 @@ import type {
   TaskConstraint,
   TaskGoal,
   TaskNode,
+  TaskRunWindow,
   TaskScopeRow,
 } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 // 紧凑格式化 token 数（12345 → 12.3k，2000000 → 2M）。
 function fmtTokens(n: number): string {
@@ -130,6 +144,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [scopeErr, setScopeErr] = React.useState("");
   // 测试范围列表默认只露前几条，超出部分用「展开其余 N 条」放出。
   const [scopeExpanded, setScopeExpanded] = React.useState(false);
+  // 运行时段编辑弹窗：草稿与已保存值分开，取消不影响任务。
+  const [windowOpen, setWindowOpen] = React.useState(false);
+  const [windowDraft, setWindowDraft] = React.useState<TaskRunWindow | null>(null);
+  const [windowSaving, setWindowSaving] = React.useState(false);
   // 按模型的 token 用量（来自常开的 llm_usage 计量账本，逐次精确）。
   const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
   // 目标管理：目标列表 + 新增表单 + 行内编辑状态。
@@ -441,6 +459,21 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     },
     { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 },
   );
+
+  // 保存运行时段（null = 清除）。后端会立刻按新时段校正一次运行状态。
+  const saveRunWindow = async (next: TaskRunWindow | null) => {
+    setWindowSaving(true);
+    try {
+      const updated = await api.setTaskRunWindow(taskId, next);
+      setTask(updated);
+      setWindowOpen(false);
+      toast.success(next ? "运行时段已更新" : "已清除运行时段");
+    } catch (e) {
+      toast.error("保存失败：" + (e as Error).message);
+    } finally {
+      setWindowSaving(false);
+    }
+  };
 
   return (
     <div className="flex flex-col gap-4">
@@ -817,6 +850,55 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
+      {/* 运行时段（定时任务）：窗口外自动暂停、窗口开始自动恢复。可在任务进行中随时改。 */}
+      <Card>
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <CalendarClockIcon className="size-4 text-violet-500" /> 运行时段
+            <span className="text-muted-foreground text-xs font-normal">
+              {task?.run_window ? describeRunWindow(task.run_window) : "（不限时段，任务随时可运行）"}
+            </span>
+          </CardTitle>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setWindowDraft(task?.run_window ?? null);
+              setWindowOpen(true);
+            }}
+          >
+            <PencilIcon className="size-3.5" /> {task?.run_window ? "修改" : "设置"}
+          </Button>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center gap-2 text-sm">
+          {task?.run_window ? (
+            <>
+              <span
+                className={cn(
+                  "rounded px-1.5 py-0.5 text-xs",
+                  task.window_active
+                    ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                    : "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+                )}
+              >
+                {task.window_active ? "当前在时段内" : "当前不在时段内"}
+              </span>
+              {!task.window_active && task.window_next_at ? (
+                <span className="text-muted-foreground text-xs">
+                  下次开始：{new Date(task.window_next_at).toLocaleString("zh-CN", { hour12: false })}
+                </span>
+              ) : null}
+              {task.window_paused ? (
+                <span className="text-muted-foreground text-xs">任务因时段结束已自动暂停，到点会自行继续</span>
+              ) : null}
+            </>
+          ) : (
+            <span className="text-muted-foreground text-xs">
+              未设置时段时任务会一直跑下去；设置后只在窗口内运行，窗口外自动暂停。
+            </span>
+          )}
+        </CardContent>
+      </Card>
       {/* 测试范围：覆盖度分母 + 授权边界，可手动增删；条目超过 6 条时列表折叠。 */}
       <Card>
         <CardHeader>
@@ -1070,6 +1152,36 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <StatCard label="确认发现" value={taskFindings.length} icon={BugIcon} sub="本任务" />
         <StatCard label="意图总数" value={intents.length} icon={AlertTriangleIcon} sub="本任务全部意图" />
       </div>
+
+      {/* 运行时段编辑器：改完立刻按新时段校正，不用等下一次调度 tick。 */}
+      <Dialog open={windowOpen} onOpenChange={setWindowOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>运行时段</DialogTitle>
+            <DialogDescription>
+              设定后任务只在时段内运行。时段结束自动暂停，下次时段开始自动继续；手动暂停的任务不会被自动拉起。
+            </DialogDescription>
+          </DialogHeader>
+          <RunWindowEditor
+            value={windowDraft}
+            onChange={setWindowDraft}
+            idPrefix="task-run-window"
+            disabled={windowSaving}
+          />
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setWindowOpen(false)} disabled={windowSaving}>
+              取消
+            </Button>
+            <Button variant="outline" onClick={() => void saveRunWindow(null)} disabled={windowSaving}>
+              清除时段
+            </Button>
+            <Button onClick={() => void saveRunWindow(windowDraft)} disabled={windowSaving || !windowDraft}>
+              {windowSaving ? <Spinner data-icon="inline-start" /> : null}
+              保存
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

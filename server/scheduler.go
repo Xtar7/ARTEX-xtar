@@ -51,6 +51,7 @@ func (sc *Scheduler) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			sc.s.reconcileConcurrency() // 并发上限:有空位就把排队任务补位启动
+			sc.enforceRunWindows()      // 运行时段:窗口外自动暂停、窗口开始自动恢复
 			sc.step()
 		}
 	}

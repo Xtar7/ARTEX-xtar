@@ -1,0 +1,359 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/agent"
+)
+
+// 运行时段（Run Window）：让任务只在指定时段内跑。
+//
+// 两种模式：
+//   - daily：每天（或每周指定几天）的固定钟点区间，允许跨午夜（22:00 → 02:00）。
+//     例：「每天 16:00–20:00」「工作日 09:00–18:00」「本周内每天 16:00–20:00」（配合 from/to）。
+//   - range：一段绝对时间，可跨日期。
+//     例：「周一 08:00 → 周三 14:00」。
+//
+// 所有时间按服务器本地时区解释，与任务超时、活动时间一致，不做时区换算。
+// 窗口外由调度器自动暂停任务，窗口开始时自动恢复；用户手动暂停的任务不会被自动拉起。
+type RunWindow struct {
+	Mode     string `json:"mode"` // daily | range
+	Days     []int  `json:"days,omitempty"`
+	Start    string `json:"start,omitempty"`     // daily: HH:MM
+	End      string `json:"end,omitempty"`       // daily: HH:MM，小于 Start 表示跨午夜
+	FromDate string `json:"from_date,omitempty"` // daily: 生效起始日 YYYY-MM-DD（含），空=不限
+	ToDate   string `json:"to_date,omitempty"`   // daily: 生效截止日 YYYY-MM-DD（含），空=不限
+	StartAt  string `json:"start_at,omitempty"`  // range: RFC3339
+	EndAt    string `json:"end_at,omitempty"`    // range: RFC3339
+
+	// 解析后的派生值，仅进程内使用（json 序列化时被忽略）。
+	startMin int
+	endMin   int
+	startAt  time.Time
+	endAt    time.Time
+	fromDate *time.Time
+	toDate   *time.Time
+}
+
+const (
+	runWindowModeDaily = "daily"
+	runWindowModeRange = "range"
+)
+
+// enforceRunWindows 在每个调度 tick 校正所有配了时段的任务。
+func (sc *Scheduler) enforceRunWindows() {
+	for _, t := range sc.s.m.List() {
+		sc.s.enforceTaskRunWindow(t)
+	}
+}
+
+// enforceTaskRunWindow 按任务当前时段校正运行状态：
+//   - 窗口外 → 自动暂停，并标记 window_paused；
+//   - 窗口内且这次暂停是时段触发的 → 自动恢复；用户手动暂停的任务不动。
+func (s *Server) enforceTaskRunWindow(t *Task) {
+	if t == nil {
+		return
+	}
+	lifecycle := t.lifecycleSnapshot()
+	if lifecycle.RunWindow == nil || isTerminalStatus(lifecycle.Status) || s.engine.IsDeleting(t.ID) {
+		return
+	}
+	if lifecycle.RunWindow.ActiveAt(time.Now()) {
+		if !lifecycle.Paused || !lifecycle.WindowPaused {
+			return
+		}
+		if _, err := s.applyTaskControlWithCause(t, "resume", agent.AbortPausedByUser); err != nil {
+			log.Printf("[run-window] 任务 #%s 到点恢复失败: %v", t.ID, err)
+		}
+		return
+	}
+	// 已暂停（用户或时段）、排队中、终态都不重复处理。
+	if lifecycle.Paused || lifecycle.Queued || s.engine.IsPaused(t.ID) {
+		return
+	}
+	cause := agent.Causef("run_window_closed", "运行时段已结束",
+		"当前时间不在任务的运行时段内，已自动暂停；下次时段开始会自动继续")
+	if _, err := s.applyTaskControlWithCause(t, "pause", cause); err != nil {
+		return // 任务刚被别处暂停/结束，下个 tick 再看
+	}
+	if err := s.m.SetTaskWindowPaused(t.ID, true); err != nil {
+		log.Printf("[run-window] 任务 #%s 标记时段暂停失败: %v", t.ID, err)
+	}
+}
+
+// encodeRunWindow 校验并序列化前端传来的运行时段。nil = 不限时段（返回 nil）。
+func encodeRunWindow(w *RunWindow) (json.RawMessage, error) {
+	if w == nil {
+		return nil, nil
+	}
+	if err := w.normalize(); err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(w)
+	if err != nil {
+		return nil, fmt.Errorf("运行时段序列化失败：%v", err)
+	}
+	return raw, nil
+}
+
+// updateTaskRunWindow 设置或清除任务运行时段。
+// 请求体 {"run_window": {...}} 表示设置，{"run_window": null} 或 {} 表示清除。
+func (s *Server) updateTaskRunWindow(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := s.m.Task(id); !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+	var req struct {
+		RunWindow *RunWindow `json:"run_window"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	raw, err := encodeRunWindow(req.RunWindow)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	updated, err := s.m.SetTaskRunWindow(id, raw)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if updated == nil {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	// 改完立刻按新时段校正一次，不用等下一个调度 tick。
+	go s.enforceTaskRunWindow(updated)
+	writeJSON(w, 200, taskDTO(updated, s.resolvedTaskStatus(updated)))
+}
+
+// ParseRunWindow 解析并校验存储的 run_window JSON。空/ null 返回 (nil, nil)。
+func ParseRunWindow(raw json.RawMessage) (*RunWindow, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	var w RunWindow
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return nil, fmt.Errorf("运行时段格式无效：%v", err)
+	}
+	if err := w.normalize(); err != nil {
+		return nil, err
+	}
+	return &w, nil
+}
+
+// normalize 校验字段并填充派生值。校验失败返回可直接展示给用户的中文错误。
+func (w *RunWindow) normalize() error {
+	w.Mode = strings.ToLower(strings.TrimSpace(w.Mode))
+	switch w.Mode {
+	case runWindowModeDaily:
+		return w.normalizeDaily()
+	case runWindowModeRange:
+		return w.normalizeRange()
+	case "":
+		return fmt.Errorf("运行时段缺少 mode")
+	default:
+		return fmt.Errorf("运行时段 mode 只能是 daily 或 range")
+	}
+}
+
+func (w *RunWindow) normalizeDaily() error {
+	if len(w.Days) == 0 {
+		return fmt.Errorf("请至少选择一天")
+	}
+	seen := map[int]bool{}
+	days := make([]int, 0, len(w.Days))
+	for _, d := range w.Days {
+		if d < 0 || d > 6 {
+			return fmt.Errorf("星期取值无效：%d", d)
+		}
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		days = append(days, d)
+	}
+	w.Days = days
+
+	start, err := parseClock(w.Start)
+	if err != nil {
+		return fmt.Errorf("开始时间无效：%v", err)
+	}
+	end, err := parseClock(w.End)
+	if err != nil {
+		return fmt.Errorf("结束时间无效：%v", err)
+	}
+	if start == end {
+		return fmt.Errorf("开始时间与结束时间不能相同")
+	}
+	w.startMin, w.endMin = start, end
+	w.Start = formatClock(start)
+	w.End = formatClock(end)
+
+	if w.FromDate != "" {
+		d, err := parseDate(w.FromDate)
+		if err != nil {
+			return fmt.Errorf("生效起始日无效：%v", err)
+		}
+		w.fromDate = &d
+		w.FromDate = d.Format("2006-01-02")
+	}
+	if w.ToDate != "" {
+		d, err := parseDate(w.ToDate)
+		if err != nil {
+			return fmt.Errorf("生效截止日无效：%v", err)
+		}
+		w.toDate = &d
+		w.ToDate = d.Format("2006-01-02")
+	}
+	if w.fromDate != nil && w.toDate != nil && w.toDate.Before(*w.fromDate) {
+		return fmt.Errorf("生效截止日不能早于起始日")
+	}
+	w.StartAt, w.EndAt = "", ""
+	return nil
+}
+
+func (w *RunWindow) normalizeRange() error {
+	start, err := parseDateTime(w.StartAt)
+	if err != nil {
+		return fmt.Errorf("开始时间无效：%v", err)
+	}
+	end, err := parseDateTime(w.EndAt)
+	if err != nil {
+		return fmt.Errorf("结束时间无效：%v", err)
+	}
+	if !end.After(start) {
+		return fmt.Errorf("结束时间必须晚于开始时间")
+	}
+	w.startAt, w.endAt = start, end
+	w.StartAt = start.Format(time.RFC3339)
+	w.EndAt = end.Format(time.RFC3339)
+	w.Days, w.Start, w.End, w.FromDate, w.ToDate = nil, "", "", "", ""
+	return nil
+}
+
+func parseClock(value string) (int, error) {
+	parts := strings.Split(strings.TrimSpace(value), ":")
+	// 某些浏览器的 <input type="time"> 会带秒（HH:MM:SS），忽略秒。
+	if len(parts) != 2 && len(parts) != 3 {
+		return 0, fmt.Errorf("应为 HH:MM")
+	}
+	h, err := strconv.Atoi(parts[0])
+	if err != nil || h < 0 || h > 23 {
+		return 0, fmt.Errorf("小时应在 0-23")
+	}
+	m, err := strconv.Atoi(parts[1])
+	if err != nil || m < 0 || m > 59 {
+		return 0, fmt.Errorf("分钟应在 0-59")
+	}
+	return h*60 + m, nil
+}
+
+func formatClock(minutes int) string {
+	return fmt.Sprintf("%02d:%02d", minutes/60, minutes%60)
+}
+
+func parseDate(value string) (time.Time, error) {
+	d, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(value), time.Local)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("应为 YYYY-MM-DD")
+	}
+	return d, nil
+}
+
+func parseDateTime(value string) (time.Time, error) {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return time.Time{}, fmt.Errorf("不能为空")
+	}
+	// 允许前端传本地时间但不带时区（2026-12-07T16:00），按服务器本地时区补齐。
+	if t, err := time.ParseInLocation("2006-01-02T15:04", v, time.Local); err == nil {
+		return t, nil
+	}
+	t, err := time.Parse(time.RFC3339, v)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("应为 RFC3339，如 2026-12-07T16:00:00+08:00")
+	}
+	return t.In(time.Local), nil
+}
+
+// ActiveAt 报告 now 是否落在窗口内。
+func (w *RunWindow) ActiveAt(now time.Time) bool {
+	if w == nil {
+		return true
+	}
+	if w.Mode == runWindowModeRange {
+		return !now.Before(w.startAt) && now.Before(w.endAt)
+	}
+	hm := now.Hour()*60 + now.Minute()
+	if w.startMin < w.endMin {
+		return w.dayAllowed(now) && hm >= w.startMin && hm < w.endMin
+	}
+	// 跨午夜：今天 start 之后属于今天这次窗口；今天 end 之前属于昨天那次窗口。
+	if w.dayAllowed(now) && hm >= w.startMin {
+		return true
+	}
+	return w.dayAllowed(now.AddDate(0, 0, -1)) && hm < w.endMin
+}
+
+// dayAllowed 判断某个自然日是否在「星期 + 生效日期」范围内（不含钟点判断）。
+func (w *RunWindow) dayAllowed(t time.Time) bool {
+	if !w.hasDay(int(t.Weekday())) {
+		return false
+	}
+	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+	if w.fromDate != nil && day.Before(*w.fromDate) {
+		return false
+	}
+	if w.toDate != nil && day.After(*w.toDate) {
+		return false
+	}
+	return true
+}
+
+func (w *RunWindow) hasDay(weekday int) bool {
+	for _, d := range w.Days {
+		if d == weekday {
+			return true
+		}
+	}
+	return false
+}
+
+// NextOpen 返回 now 之后（不含已激活的当下）最近一次窗口开始时刻。
+// 找不到（例如 range 已结束、daily 已过截止日）时返回 ok=false。
+func (w *RunWindow) NextOpen(now time.Time) (time.Time, bool) {
+	if w == nil {
+		return time.Time{}, false
+	}
+	if w.Mode == runWindowModeRange {
+		if now.Before(w.startAt) {
+			return w.startAt, true
+		}
+		return time.Time{}, false
+	}
+	// daily 最多向前找一年：覆盖「每周某天」这类稀疏规则。
+	for i := 0; i < 366; i++ {
+		day := now.AddDate(0, 0, i)
+		if !w.dayAllowed(day) {
+			continue
+		}
+		candidate := time.Date(day.Year(), day.Month(), day.Day(), w.startMin/60, w.startMin%60, 0, 0, now.Location())
+		if candidate.After(now) {
+			return candidate, true
+		}
+		// 今天的开始时刻已过，交给下一天；跨午夜的尾段由 ActiveAt 判断，这里只找下一次「开始」。
+	}
+	return time.Time{}, false
+}

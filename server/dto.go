@@ -61,6 +61,11 @@ type TaskDTO struct {
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs         []int64            `json:"company_ids"`
 	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
+	// 运行时段(定时任务)。RunWindow 为空 = 不限时段，此时 Active 恒为 true。
+	RunWindow    *RunWindow `json:"run_window,omitempty"`
+	WindowPaused bool       `json:"window_paused,omitempty"`
+	WindowActive bool       `json:"window_active"`
+	WindowNextAt string     `json:"window_next_at,omitempty"`
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -109,6 +114,15 @@ func taskDTO(t *Task, status string) TaskDTO {
 		sourceIDs = append(sourceIDs, i64s(id))
 	}
 	profileIDs := append(make([]int64, 0, len(llmState.ProfileIDs)), llmState.ProfileIDs...)
+	// 时段状态按「当前时刻」现算：Active 便宜，NextAt 只在配了时段时才算。
+	now := time.Now()
+	windowActive := lifecycle.RunWindow.ActiveAt(now)
+	nextAt := ""
+	if lifecycle.RunWindow != nil && !windowActive {
+		if next, ok := lifecycle.RunWindow.NextOpen(now); ok {
+			nextAt = rfc3339(next)
+		}
+	}
 	return TaskDTO{
 		ID:                 t.ID,
 		ExplorationID:      t.ExpID,
@@ -134,6 +148,10 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:      sourceIDs,
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
+		RunWindow:          lifecycle.RunWindow,
+		WindowPaused:       lifecycle.WindowPaused,
+		WindowActive:       windowActive,
+		WindowNextAt:       nextAt,
 	}
 }
 

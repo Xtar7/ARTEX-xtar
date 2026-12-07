@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -324,6 +325,10 @@ func (s *Server) reconcileConcurrency() {
 		// whose explicit chain/global provider is unavailable. It will be retried
 		// after the user configures or resets its LLM chain.
 		if lifecycle.Paused || (enabled && !s.engine.ReadyFor(task)) {
+			continue
+		}
+		// 运行时段外的任务不占用并发槽，等窗口开始再由 enforceRunWindows 放行。
+		if lifecycle.RunWindow != nil && !lifecycle.RunWindow.ActiveAt(time.Now()) {
 			continue
 		}
 		mode := lifecycle.QueueMode

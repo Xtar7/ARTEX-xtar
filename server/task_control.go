@@ -134,12 +134,15 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		// compensated and does not lose an otherwise valid conversation turn.
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 		out.Paused, out.Status = true, "paused"
+		// 手动暂停优先于时段：清掉时段标记，窗口开始时不会把这个任务自动拉起来。
+		_ = s.m.SetTaskWindowPaused(t.ID, false)
 		go s.reconcileConcurrency()
 	case "resume":
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return out, err
 		}
+		_ = s.m.SetTaskWindowPaused(t.ID, false)
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
 	default:

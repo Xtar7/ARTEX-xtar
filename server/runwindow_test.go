@@ -1,0 +1,159 @@
+package server
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+)
+
+func mustRunWindow(t *testing.T, raw string) *RunWindow {
+	t.Helper()
+	w, err := ParseRunWindow(json.RawMessage(raw))
+	if err != nil {
+		t.Fatalf("ParseRunWindow(%s) 失败: %v", raw, err)
+	}
+	if w == nil {
+		t.Fatalf("ParseRunWindow(%s) 返回 nil", raw)
+	}
+	return w
+}
+
+func atLocal(t *testing.T, value string) time.Time {
+	t.Helper()
+	parsed, err := time.ParseInLocation("2006-01-02 15:04", value, time.Local)
+	if err != nil {
+		t.Fatalf("解析时间 %s 失败: %v", value, err)
+	}
+	return parsed
+}
+
+// 2026-12-07 是周一，以下用例都以它为基准。
+func TestRunWindowDailyWeekday(t *testing.T) {
+	w := mustRunWindow(t, `{"mode":"daily","days":[1,2,3,4,5],"start":"09:00","end":"18:00"}`)
+	cases := []struct {
+		at   string
+		want bool
+	}{
+		{"2026-12-07 08:59", false}, // 周一，未开始
+		{"2026-12-07 09:00", true},  // 左闭
+		{"2026-12-07 17:59", true},
+		{"2026-12-07 18:00", false}, // 右开
+		{"2026-12-12 10:00", false}, // 周六不在 days 里
+	}
+	for _, c := range cases {
+		if got := w.ActiveAt(atLocal(t, c.at)); got != c.want {
+			t.Errorf("ActiveAt(%s) = %v, want %v", c.at, got, c.want)
+		}
+	}
+}
+
+func TestRunWindowDailyCrossMidnight(t *testing.T) {
+	w := mustRunWindow(t, `{"mode":"daily","days":[1],"start":"22:00","end":"02:00"}`)
+	cases := []struct {
+		at   string
+		want bool
+	}{
+		{"2026-12-07 23:30", true},  // 周一当晚
+		{"2026-12-08 01:00", true},  // 周二凌晨，属于周一那次窗口
+		{"2026-12-08 02:00", false}, // 右开
+		{"2026-12-08 23:00", false}, // 周二不在 days 里
+		{"2026-12-07 21:59", false},
+	}
+	for _, c := range cases {
+		if got := w.ActiveAt(atLocal(t, c.at)); got != c.want {
+			t.Errorf("ActiveAt(%s) = %v, want %v", c.at, got, c.want)
+		}
+	}
+}
+
+func TestRunWindowDailyDateBounds(t *testing.T) {
+	w := mustRunWindow(t, `{"mode":"daily","days":[0,1,2,3,4,5,6],"start":"16:00","end":"20:00","from_date":"2026-12-07","to_date":"2026-12-09"}`)
+	cases := []struct {
+		at   string
+		want bool
+	}{
+		{"2026-12-06 17:00", false}, // 早于生效日
+		{"2026-12-07 17:00", true},
+		{"2026-12-09 17:00", true},  // 截止日当天仍有效
+		{"2026-12-10 17:00", false}, // 超过截止日
+	}
+	for _, c := range cases {
+		if got := w.ActiveAt(atLocal(t, c.at)); got != c.want {
+			t.Errorf("ActiveAt(%s) = %v, want %v", c.at, got, c.want)
+		}
+	}
+}
+
+func TestRunWindowRange(t *testing.T) {
+	w := mustRunWindow(t, `{"mode":"range","start_at":"2026-12-07T16:00:00+08:00","end_at":"2026-12-09T14:00:00+08:00"}`)
+	cases := []struct {
+		at   string
+		want bool
+	}{
+		{"2026-12-07 15:59", false},
+		{"2026-12-07 16:00", true},
+		{"2026-12-08 12:00", true},
+		{"2026-12-09 13:59", true},
+		{"2026-12-09 14:00", false},
+	}
+	for _, c := range cases {
+		if got := w.ActiveAt(atLocal(t, c.at)); got != c.want {
+			t.Errorf("ActiveAt(%s) = %v, want %v", c.at, got, c.want)
+		}
+	}
+}
+
+func TestRunWindowNextOpen(t *testing.T) {
+	daily := mustRunWindow(t, `{"mode":"daily","days":[1,2,3,4,5],"start":"09:00","end":"18:00"}`)
+	next, ok := daily.NextOpen(atLocal(t, "2026-12-07 19:00"))
+	if !ok {
+		t.Fatal("工作日时段应有下一次开始")
+	}
+	if want := atLocal(t, "2026-12-08 09:00"); !next.Equal(want) {
+		t.Errorf("NextOpen = %v, want %v", next, want)
+	}
+
+	// 周五下班后应跳到下周一。
+	next, ok = daily.NextOpen(atLocal(t, "2026-12-11 19:00"))
+	if !ok || !next.Equal(atLocal(t, "2026-12-14 09:00")) {
+		t.Errorf("跨周 NextOpen = %v (ok=%v), want 2026-12-14 09:00", next, ok)
+	}
+
+	rng := mustRunWindow(t, `{"mode":"range","start_at":"2026-12-07T16:00:00+08:00","end_at":"2026-12-09T14:00:00+08:00"}`)
+	if next, ok := rng.NextOpen(atLocal(t, "2026-12-07 10:00")); !ok || !next.Equal(atLocal(t, "2026-12-07 16:00")) {
+		t.Errorf("range 未开始 NextOpen = %v (ok=%v)", next, ok)
+	}
+	if _, ok := rng.NextOpen(atLocal(t, "2026-12-09 15:00")); ok {
+		t.Error("range 结束后不应再有下一次开始")
+	}
+}
+
+func TestRunWindowValidation(t *testing.T) {
+	bad := []string{
+		`{"mode":"daily","days":[],"start":"09:00","end":"18:00"}`,                                                  // 没选星期
+		`{"mode":"daily","days":[1],"start":"09:00","end":"09:00"}`,                                                 // 起止相同
+		`{"mode":"daily","days":[1],"start":"25:00","end":"18:00"}`,                                                 // 小时越界
+		`{"mode":"daily","days":[7],"start":"09:00","end":"18:00"}`,                                                 // 星期越界
+		`{"mode":"daily","days":[1],"start":"09:00","end":"18:00","from_date":"2026-12-10","to_date":"2026-12-01"}`, // 截止早于起始
+		`{"mode":"range","start_at":"2026-12-09T14:00:00+08:00","end_at":"2026-12-07T16:00:00+08:00"}`,              // 结束早于开始
+		`{"mode":"range","start_at":"2026-12-07T16:00:00+08:00","end_at":"2026-12-07T16:00:00+08:00"}`,              // 起止相同
+		`{"mode":"weird"}`, // 未知模式
+	}
+	for _, raw := range bad {
+		if _, err := ParseRunWindow(json.RawMessage(raw)); err == nil {
+			t.Errorf("ParseRunWindow(%s) 应报错", raw)
+		}
+	}
+
+	if w, err := ParseRunWindow(nil); err != nil || w != nil {
+		t.Errorf("空时段应返回 (nil, nil)，实际 (%v, %v)", w, err)
+	}
+}
+
+// 没有时段配置时任务应始终视为可运行，避免把「未配置」误判成「永不运行」。
+func TestRunWindowNilAlwaysActive(t *testing.T) {
+	var w *RunWindow
+	if !w.ActiveAt(time.Now()) {
+		t.Error("nil 时段应恒为可运行")
+	}
+}

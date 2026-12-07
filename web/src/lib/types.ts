@@ -39,6 +39,24 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+  run_window?: TaskRunWindow | null; // 运行时段(定时任务);缺省=不限时段,任务随时可跑
+  window_paused?: boolean; // 当前暂停是否由运行时段触发
+  window_active?: boolean; // 此刻是否在时段内(未配置时段时恒为 true)
+  window_next_at?: string; // 下次时段开始时刻(RFC3339);无后续窗口时为空
+}
+
+// 运行时段(定时任务)。窗口外调度器自动暂停,窗口开始时自动恢复。
+//   daily: 每天/每周指定几天的钟点区间,允许跨午夜(start > end,如 22:00→02:00)
+//   range: 一段绝对时间,可跨日期(如 周一 08:00 → 周三 14:00)
+export interface TaskRunWindow {
+  mode: "daily" | "range";
+  days?: number[]; // daily: 0=周日 … 6=周六
+  start?: string; // daily: "HH:MM"
+  end?: string; // daily: "HH:MM";小于 start 表示跨午夜
+  from_date?: string; // daily: 生效起始日 YYYY-MM-DD(含)
+  to_date?: string; // daily: 生效截止日 YYYY-MM-DD(含)
+  start_at?: string; // range: RFC3339
+  end_at?: string; // range: RFC3339
 }
 
 export interface TaskCategory {

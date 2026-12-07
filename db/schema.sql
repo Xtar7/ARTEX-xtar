@@ -558,6 +558,13 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS llm_chain_revision BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+-- 运行时段(定时任务):NULL=不限时段,任务始终可跑。
+-- daily={mode,days,start,end,from_date,to_date} 每天/每周指定几天的钟点区间(可跨午夜);
+-- range={mode,start_at,end_at} 一段可跨日期的绝对时间。见 server/runwindow.go。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window JSONB;
+-- 本次暂停是否由运行时段触发;只有它为 true 时,窗口开始才自动恢复,
+-- 避免把用户手动暂停的任务悄悄拉起来。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS window_paused BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_tasks_category ON tasks(category_id, created_at DESC)
     WHERE deleted_at IS NULL AND category_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_pinned ON tasks(pinned_at DESC)

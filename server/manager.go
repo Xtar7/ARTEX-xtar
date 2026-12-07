@@ -58,6 +58,9 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	// RunWindow 是运行时段(定时任务);nil=不限时段。WindowPaused 表示当前暂停是否由时段触发。
+	RunWindow            *RunWindow `json:"run_window,omitempty"`
+	WindowPaused         bool       `json:"window_paused,omitempty"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -92,6 +95,8 @@ type taskLifecycleState struct {
 	CompanyIDs    []int64
 	CategoryID    *int64
 	CategoryName  string
+	RunWindow     *RunWindow
+	WindowPaused  bool
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -119,6 +124,8 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
 		CategoryID:    cloneInt64Ptr(t.CategoryID),
 		CategoryName:  t.CategoryName,
+		RunWindow:     t.RunWindow,
+		WindowPaused:  t.WindowPaused,
 	}
 }
 
@@ -143,6 +150,8 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CompanyIDs = append(t.CompanyIDs[:0], state.CompanyIDs...)
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
+	t.RunWindow = state.RunWindow
+	t.WindowPaused = state.WindowPaused
 	t.lifecycleMu.Unlock()
 }
 
@@ -829,6 +838,8 @@ func unixNanoOrZero(t *time.Time) int64 {
 }
 
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
+	// 运行时段解析失败时按「不限时段」处理：宁可按原行为跑，也不要因为一条坏配置卡死任务。
+	window, _ := ParseRunWindow(pt.RunWindow)
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:       pt.Name,
@@ -846,6 +857,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		RunWindow: window, WindowPaused: pt.WindowPaused,
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
 }
@@ -1225,6 +1237,52 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 		})
 	}
 	m.mu.Unlock()
+	return nil
+}
+
+// SetTaskRunWindow 持久化运行时段并同步内存任务。raw 为空表示清除时段。
+func (m *Manager) SetTaskRunWindow(taskID string, raw json.RawMessage) (*Task, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, nil
+	}
+	pt, err := m.pg.SetTaskRunWindow(id, raw)
+	if err != nil || pt == nil {
+		return nil, err
+	}
+	window, _ := ParseRunWindow(pt.RunWindow)
+	m.mu.RLock()
+	t := m.tasks[taskID]
+	m.mu.RUnlock()
+	if t == nil {
+		return nil, nil
+	}
+	// window_paused 保留原值：若任务正被上一个时段暂停，改成当前生效的时段应立即恢复。
+	t.updateLifecycle(func(state *taskLifecycleState) {
+		state.RunWindow = window
+	})
+	return t, nil
+}
+
+// SetTaskWindowPaused 记录「本次暂停由运行时段触发」，用于窗口开始时决定是否自动恢复。
+func (m *Manager) SetTaskWindowPaused(taskID string, paused bool) error {
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return fmt.Errorf("bad task id")
+	}
+	if err := m.pg.SetTaskWindowPaused(id, paused); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	t := m.tasks[taskID]
+	m.mu.RUnlock()
+	if t != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.WindowPaused = paused
+		})
+	}
 	return nil
 }
 
