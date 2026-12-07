@@ -25,6 +25,9 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 		`billing_not_active`,
 		`credit balance is too low`,
 		`账户余额不足，请充值`,
+		`今日额度已用完`,
+		`免费额度已用尽`,
+		`openai: status 429: {"error":{"message":"You have used up today's text quota and are now limited to 1 request every 5 minutes. Try again after 11:33:58. (request id: 2026120411321176282640GttRG9iE)","type":"AgnesAI_error","param":"","code":"rate_limit_exceeded"}}`,
 	}
 	for _, message := range positive {
 		if !IsQuotaExhaustedMessage(message) {
@@ -63,6 +66,7 @@ func TestQuotaAwareTransportOnlyNormalizesExplicitQuota429(t *testing.T) {
 		wantStatus int
 	}{
 		{name: "quota", status: http.StatusTooManyRequests, body: `{"code":"insufficient_quota"}`, wantStatus: http.StatusPaymentRequired},
+		{name: "daily quota with rate_limit code", status: http.StatusTooManyRequests, body: `{"error":{"message":"You have used up today's text quota and are now limited to 1 request every 5 minutes.","code":"rate_limit_exceeded"}}`, wantStatus: http.StatusPaymentRequired},
 		{name: "ordinary rate limit", status: http.StatusTooManyRequests, body: `{"message":"rate limit exceeded"}`, wantStatus: http.StatusTooManyRequests},
 		{name: "server error", status: http.StatusInternalServerError, body: `insufficient_quota`, wantStatus: http.StatusInternalServerError},
 	}

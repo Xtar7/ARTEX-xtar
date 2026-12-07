@@ -289,12 +289,25 @@ func (c Config) NewProvider() (llm.Provider, error) {
 var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
 var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
 
+// periodQuotaExhausted catches gateways that describe a DAILY/period quota as
+// used up but still return 429 with code=rate_limit_exceeded (e.g. AgnesAI's
+// "used up today's text quota ... limited to 1 request every 5 minutes").
+// "Used up ... quota" is an explicit exhaustion signal, unlike the generic
+// "rate limit"/"quota exceeded" wording that only means a transient throttle.
+// Checked BEFORE transientQuotaLimit so the rate_limit code in the same body
+// cannot mask it.
+var periodQuotaExhausted = regexp.MustCompile(`(?i)\b(?:used\s+up|used\s+all|ran\s+out\s+of|run\s+out\s+of|exhausted|depleted)\b[^.;]{0,80}?\b(?:quota|credit|balance)\b|\b(?:quota|credit|balance)\b[^.;]{0,80}?\b(?:used\s+up|exhausted|depleted)\b`)
+var chineseQuotaExhausted = regexp.MustCompile(`(?:额度|配额|余额)[^。；;]{0,10}(?:用完|用尽|耗尽)|(?:用完|用尽|耗尽)[^。；;]{0,10}(?:额度|配额|余额)`)
+
 func IsQuotaExhaustedMessage(message string) bool {
 	message = strings.ToLower(message)
 	// Authentication/authorization and provider-side 5xx failures never rotate,
 	// even when a gateway happens to echo a quota-looking phrase in the body.
 	if nonFailoverHTTPStatus.MatchString(message) {
 		return false
+	}
+	if periodQuotaExhausted.MatchString(message) || chineseQuotaExhausted.MatchString(message) {
+		return true
 	}
 	// Provider APIs frequently describe an ordinary rate limit as "quota
 	// exceeded", especially Google-style responses containing a quota metric.
