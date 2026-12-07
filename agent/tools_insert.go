@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/Xtar7/ARTEX-xtar/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 

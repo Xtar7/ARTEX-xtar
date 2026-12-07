@@ -6,8 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
+	"github.com/Xtar7/ARTEX-xtar/db"
+	"github.com/Xtar7/ARTEX-xtar/intercept"
 )
 
 func TestInterceptFilterHTTP(t *testing.T) {

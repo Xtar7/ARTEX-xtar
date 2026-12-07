@@ -15,10 +15,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/Xtar7/ARTEX-xtar/agent"
+	"github.com/Xtar7/ARTEX-xtar/db"
+	"github.com/Xtar7/ARTEX-xtar/llmrec"
+	"github.com/Xtar7/ARTEX-xtar/sidequestion"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
