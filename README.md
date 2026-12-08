@@ -60,6 +60,33 @@ AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
 ---
 
+## 功能亮点
+
+### 执行计划（定时任务）
+
+任务详情页的「执行计划」卡片可为**单个任务**配置执行窗口，由后端调度器执行；未配置时任务按原有逻辑运行，不受影响。
+
+- **三种模式**：单次执行（指定起止时间，可跨日期）、每周重复（选择星期 + 有效日期范围 + 每日时段）、自定义时间段（连续跨日期区间，如周一 08:00 → 周三 14:00）。
+- **跨午夜**：结束时间早于开始时间表示次日结束（如 22:00 → 次日 02:00），按日期归属正确处理，不会被误判为连续日期区间。
+- **自动暂停 / 恢复**：窗口外自动暂停任务，到点自动继续；用户手动暂停的任务不会被自动拉起。
+- **任务列表徽标**：配了计划的任务在状态列显示时钟徽标，仅在任务真正运行时点亮；悬浮显示完整时段与下次开始时间。
+- **暂停与删除**：暂停只停调度、保留原配置，恢复后规则不变；删除后回到不限时段。
+- **时区**：时间按服务端本地时区解释（默认 Asia/Shanghai, UTC+08:00）。真正的触发时刻由后端调度器决定，不依赖浏览器定时器。
+
+### 漏洞发现与复测
+
+- 漏洞详情页的**摘要、PoC、详细报告、漏洞复测记录**均带一键复制按钮，内容为空时不显示按钮。
+- 报告中的 PoC 代码块自动换行，长行不再横向滚动。
+- 测试范围列表默认展示部分条目，底部统一展开 / 收起，不额外增加按钮。
+- 复测记录以结构化 Markdown 复制，便于直接粘贴到工单或报告。
+
+### LLM 故障转移
+
+- 任务可配置**有序的 LLM 故障转移链**：某个配置额度耗尽或连续报错时自动切到下一个，任务不中断；也支持全局 LLM 池。
+- 区分两类限流：瞬时 `429 / rate limit` 按退避重试；「`used up today's text quota`」「额度已用完 / 耗尽」这类**周期额度耗尽**信号（含 AgnesAI 的 `429 + rate_limit_exceeded`）直接触发故障转移，不再在当前配置上空等。
+
+---
+
 ## 安装
 
 > 依赖数据库 **PostgreSQL**；探索需配置 **LLM**（`ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，也可在 UI 里配）。
@@ -90,7 +117,7 @@ docker compose up -d          # 拉取 ghcr.io/xtar7/artex-xtar 镜像 + postgre
 ```
 
 > 镜像由本仓库 CI 自动构建并推送到 GitHub Container Registry：**`ghcr.io/xtar7/artex-xtar`**（多架构 amd64/arm64）。
-> 想固定版本就设 `ARTEX_TAG`（如 `ARTEX_TAG=v2.3.2`），留空默认 `latest`。
+> 想固定版本就设 `ARTEX_TAG`（如 `ARTEX_TAG=v2.3.6`），留空默认 `latest`。
 > 镜像拉不动（或想自行改代码）时，本地从纯源码构建即可：`docker compose build && docker compose up -d`。
 > Dockerfile 为多阶段构建（前端静态导出 → Go 静态编译 → 运行镜像），默认走国内友好依赖源，可加 `--build-arg GOPROXY=... / --build-arg NPM_REGISTRY=...` 覆盖。
 
@@ -177,7 +204,7 @@ cd ARTEX-xtar
 ```bash
 cd ARTEX-xtar
 git pull                       # 更新 compose / 脚本（可选）
-# 指定版本：在 .env 设 ARTEX_TAG=v2.3.2；不设则用 latest
+# 指定版本：在 .env 设 ARTEX_TAG=v2.3.6；不设则用 latest
 docker compose pull artex
 docker compose up -d artex     # 换新镜像重启 → 自动迁移 schema
 docker image prune -f          # 清理旧镜像（可选）
