@@ -4,9 +4,6 @@
 
 AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
-
-🌐 **在线 Demo（模拟数据）**： [https://artex-demo.mhtsec.com](https://artex-demo.mhtsec.com)
-
 📦 **该仓库为ARTEX最后一个版本纯源码备份。镜像由本仓库 CI 自动构建并推送到 GitHub Container Registry：`ghcr.io/xtar7/artex-xtar`（amd64/arm64）；拉取失败时可 `docker compose build` 从纯源码本地构建，无任何外部预编译依赖。**
 
 </div>
@@ -15,7 +12,6 @@ AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
 ## 截图预览
 
-> 完整交互见[在线 Demo](https://artex-demo.mhtsec.com)（纯前端 + Mock 数据，无需后端）。
 
 | 仪表盘（总览 / Token 消耗 / 活动流） | 任务列表 |
 | :---: | :---: |
@@ -464,11 +460,11 @@ flowchart TB
 
 ## 交流群
 
-扫码关注微信公众号 **SecSentry**，在公众号后台私信即可入群交流。
+扫码关注微信公众号 **醉言归**。
 
 <div align="center">
 
-<img src="screenshots/wx.png" alt="微信公众号 SecSentry" width="480" />
+<img src="screenshots/wx.webp" alt="微信公众号 SecSentry" width="480" />
 
 </div>
 
