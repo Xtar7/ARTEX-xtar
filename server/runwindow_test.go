@@ -157,3 +157,31 @@ func TestRunWindowNilAlwaysActive(t *testing.T) {
 		t.Error("nil 时段应恒为可运行")
 	}
 }
+
+// schedule_mode 只是前端呈现提示：必须能随配置往返，且不能影响调度判定。
+func TestRunWindowScheduleModeRoundTrip(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{`{"mode":"daily","schedule_mode":"weekly","days":[1],"start":"09:00","end":"18:00"}`, scheduleModeWeekly},
+		{`{"mode":"range","schedule_mode":"once","start_at":"2026-12-07T16:00:00+08:00","end_at":"2026-12-07T20:00:00+08:00"}`, scheduleModeOnce},
+		{`{"mode":"range","schedule_mode":"interval","start_at":"2026-12-07T08:00:00+08:00","end_at":"2026-12-09T14:00:00+08:00"}`, scheduleModeInterval},
+		{`{"mode":"range","start_at":"2026-12-07T08:00:00+08:00","end_at":"2026-12-09T14:00:00+08:00"}`, scheduleModeInterval},
+		{`{"mode":"daily","schedule_mode":"nonsense","days":[1],"start":"09:00","end":"18:00"}`, scheduleModeWeekly},
+	}
+	for _, tc := range cases {
+		w := mustRunWindow(t, tc.raw)
+		if w.ScheduleMode != tc.want {
+			t.Errorf("ParseRunWindow(%s).ScheduleMode = %q, want %q", tc.raw, w.ScheduleMode, tc.want)
+		}
+		raw, err := json.Marshal(w)
+		if err != nil {
+			t.Fatalf("序列化失败: %v", err)
+		}
+		again := mustRunWindow(t, string(raw))
+		if again.ScheduleMode != tc.want {
+			t.Errorf("往返后 ScheduleMode = %q, want %q", again.ScheduleMode, tc.want)
+		}
+	}
+}

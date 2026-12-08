@@ -348,6 +348,22 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 	return n, nil
 }
 
+// ReopenFailedIntentsOnRestart reopens recoverable failure states left behind by
+// a crash or restart. 'blocked' (interrupted/refused) and 'exhausted' (LLM/turn/
+// timeout error) are both retryable once a fresh process is up; 'stopped' is the
+// deliberate terminal state used for user stops and task-completion cleanup, so
+// it is never reopened automatically.
+func (s *ExplorationStore) ReopenFailedIntentsOnRestart() (int64, error) {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='open', completed_at=NULL, blocked_reason=NULL
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('blocked','exhausted')`, s.expID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	// terminal states stamp completed_at; reopening (back to open/running) clears it.
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"

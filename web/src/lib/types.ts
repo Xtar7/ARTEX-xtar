@@ -50,6 +50,7 @@ export interface Task {
 //   range: 一段绝对时间,可跨日期(如 周一 08:00 → 周三 14:00)
 export interface TaskRunWindow {
   mode: "daily" | "range";
+  schedule_mode?: "once" | "weekly" | "interval"; // 执行计划的呈现模式；调度仍按 mode 判定
   days?: number[]; // daily: 0=周日 … 6=周六
   start?: string; // daily: "HH:MM"
   end?: string; // daily: "HH:MM";小于 start 表示跨午夜

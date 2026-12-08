@@ -1,0 +1,648 @@
+"use client";
+
+import * as React from "react";
+
+import { CalendarClockIcon, ClockIcon, PauseIcon, PencilIcon, PlayIcon, Trash2Icon } from "lucide-react";
+import { toast } from "sonner";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Spinner } from "@/components/ui/spinner";
+import { api } from "@/lib/api";
+import type { Task, TaskRunWindow } from "@/lib/types";
+import { cn } from "@/lib/utils";
+
+// 执行计划（ExecutionSchedule）。
+//
+// 后端已有「运行时段」调度能力：daily = 每周指定几天的钟点区间（可跨午夜），
+// range = 一段绝对时间（可跨日期）。本组件只做配置呈现与交互适配，不重复实现调度：
+//   单次执行 / 自定义时间段 → range（靠 schedule_mode 区分回显，不影响调度判定）
+//   每周重复               → daily
+// 未配置计划时保持任务原有运行逻辑。
+
+type ScheduleMode = NonNullable<TaskRunWindow["schedule_mode"]>;
+
+interface ScheduleDraft {
+  mode: ScheduleMode;
+  // 每周重复
+  days: number[];
+  fromDate: string;
+  toDate: string;
+  startTime: string;
+  endTime: string;
+  // 单次执行 / 自定义时间段（服务端本地时区的墙钟时间）
+  startAt: string;
+  endAt: string;
+}
+
+const MODE_LABELS: Record<ScheduleMode, string> = {
+  once: "单次执行",
+  weekly: "每周重复",
+  interval: "自定义时间段",
+};
+
+const MODE_OPTIONS: { value: ScheduleMode; hint: string }[] = [
+  { value: "once", hint: "一个指定时间段" },
+  { value: "weekly", hint: "按星期周期重复" },
+  { value: "interval", hint: "连续跨日期窗口" },
+];
+
+const WEEKDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+const WEEKDAY_OPTIONS = [1, 2, 3, 4, 5, 6, 0];
+const WORKDAYS = [1, 2, 3, 4, 5];
+
+function pad2(n: number) {
+  return String(n).padStart(2, "0");
+}
+
+// datetime-local 需要本地墙钟时间 "YYYY-MM-DDTHH:mm"。
+function toWallInput(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+// 后端会把 RFC3339 归一到服务端本地时区后再返回；取其中的墙钟部分展示，
+// 避免浏览器时区与服务端时区不一致时把时间"平移"掉。
+function wallFromRFC3339(value?: string): string {
+  if (!value) return "";
+  const matched = value.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
+  return matched ? `${matched[1]}T${matched[2]}` : "";
+}
+
+function splitWall(value?: string): { date: string; time: string } {
+  const wall = wallFromRFC3339(value);
+  if (!wall) return { date: "—", time: "—" };
+  const [date, time] = wall.split("T");
+  return { date, time: time ?? "—" };
+}
+
+function displayWall(value?: string): string {
+  const { date, time } = splitWall(value);
+  return `${date} ${time}`;
+}
+
+function scheduleModeOf(w: TaskRunWindow): ScheduleMode {
+  if (w.mode === "daily") return "weekly";
+  return w.schedule_mode === "once" ? "once" : "interval";
+}
+
+function isCrossMidnight(start?: string, end?: string): boolean {
+  if (!start || !end) return false;
+  return start.slice(0, 5) > end.slice(0, 5);
+}
+
+function defaultDraft(mode: ScheduleMode): ScheduleDraft {
+  const now = new Date();
+  const from = new Date(now.getTime() + 3600_000);
+  from.setMinutes(0, 0, 0);
+  const to = new Date(from.getTime() + (mode === "once" ? 4 : 48) * 3600_000);
+  return {
+    mode,
+    days: [...WORKDAYS],
+    fromDate: toWallInput(now).slice(0, 10),
+    toDate: toWallInput(new Date(now.getTime() + 30 * 86_400_000)).slice(0, 10),
+    startTime: "09:00",
+    endTime: "18:00",
+    startAt: toWallInput(from),
+    endAt: toWallInput(to),
+  };
+}
+
+function draftFromWindow(w: TaskRunWindow | null | undefined): ScheduleDraft {
+  if (!w) return defaultDraft("weekly");
+  const mode = scheduleModeOf(w);
+  const base = defaultDraft(mode);
+  if (w.mode === "daily") {
+    return {
+      ...base,
+      days: [...(w.days ?? [])].sort((a, b) => a - b),
+      fromDate: w.from_date ?? "",
+      toDate: w.to_date ?? "",
+      startTime: (w.start ?? "").slice(0, 5),
+      endTime: (w.end ?? "").slice(0, 5),
+    };
+  }
+  return {
+    ...base,
+    startAt: wallFromRFC3339(w.start_at) || base.startAt,
+    endAt: wallFromRFC3339(w.end_at) || base.endAt,
+  };
+}
+
+function draftToWindow(d: ScheduleDraft): TaskRunWindow {
+  if (d.mode === "weekly") {
+    return {
+      mode: "daily",
+      schedule_mode: "weekly",
+      days: d.days,
+      start: d.startTime,
+      end: d.endTime,
+      from_date: d.fromDate || undefined,
+      to_date: d.toDate || undefined,
+    };
+  }
+  // 不带时区的 "YYYY-MM-DDTHH:mm" 由后端按服务端本地时区解析，避免浏览器时区偏移。
+  return {
+    mode: "range",
+    schedule_mode: d.mode,
+    start_at: d.startAt,
+    end_at: d.endAt,
+  };
+}
+
+function validateDraft(d: ScheduleDraft): string {
+  if (d.mode === "weekly") {
+    if (d.days.length === 0) return "请至少选择一个重复日期";
+    if (!d.startTime || !d.endTime) return "请填写每日开始与结束时间";
+    if (d.startTime === d.endTime) return "开始时间与结束时间不能相同";
+    if (d.fromDate && d.toDate && d.toDate < d.fromDate) return "有效结束日期不能早于开始日期";
+    return "";
+  }
+  if (!d.startAt || !d.endAt) return "请填写开始与结束时间";
+  if (d.endAt <= d.startAt) return "结束时间必须晚于开始时间";
+  return "";
+}
+
+type ScheduleStatus = "unconfigured" | "enabled" | "paused";
+
+function statusOf(task: Task): ScheduleStatus {
+  if (!task.run_window) return "unconfigured";
+  return task.paused || task.window_paused ? "paused" : "enabled";
+}
+
+const STATUS_META: Record<ScheduleStatus, { label: string; className: string }> = {
+  unconfigured: { label: "未配置", className: "text-muted-foreground" },
+  enabled: { label: "已启用", className: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" },
+  paused: { label: "已暂停", className: "bg-amber-500/15 text-amber-600 dark:text-amber-400" },
+};
+
+function InfoRow({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
+  return (
+    <div className={cn("min-w-0", className)}>
+      <div className="text-muted-foreground text-xs">{label}</div>
+      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-sm">{children}</div>
+    </div>
+  );
+}
+
+function isTaskLike(value: unknown): value is Task {
+  return !!value && typeof value === "object" && "id" in value && "status" in value;
+}
+
+function nextExecutionText(task: Task | null): string {
+  if (!task) return "—";
+  if (task.window_next_at) return displayWall(task.window_next_at);
+  return task.window_active ? "当前处于时段内" : "—";
+}
+
+export function ExecutionScheduleCard({
+  task,
+  taskId,
+  onUpdated,
+}: {
+  task: Task | null;
+  taskId: string;
+  onUpdated: (next: Task) => void;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const [draft, setDraft] = React.useState<ScheduleDraft>(() => defaultDraft("weekly"));
+  const [saving, setSaving] = React.useState(false);
+  const [error, setError] = React.useState("");
+
+  const status = task ? statusOf(task) : "unconfigured";
+  const window = task?.run_window ?? null;
+  const mode = window ? scheduleModeOf(window) : null;
+
+  const openEditor = () => {
+    setDraft(draftFromWindow(window));
+    setError("");
+    setOpen(true);
+  };
+
+  const closeEditor = () => {
+    if (saving) return;
+    setOpen(false);
+    setError("");
+  };
+
+  const patch = (part: Partial<ScheduleDraft>) => setDraft((prev) => ({ ...prev, ...part }));
+
+  const toggleDay = (day: number) =>
+    setDraft((prev) => {
+      const days = new Set(prev.days);
+      if (days.has(day)) days.delete(day);
+      else days.add(day);
+      return { ...prev, days: [...days].sort((a, b) => a - b) };
+    });
+
+  const save = async () => {
+    const validationError = validateDraft(draft);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+    setError("");
+    setSaving(true);
+    try {
+      const payload = draftToWindow(draft);
+      const updated = await api.setTaskRunWindow(taskId, payload);
+      if (isTaskLike(updated)) {
+        onUpdated(updated);
+      } else if (task) {
+        // 演示模式：后端不落库，本地乐观更新以便继续预览交互。
+        onUpdated({
+          ...task,
+          run_window: payload,
+          window_paused: false,
+          window_active: true,
+          window_next_at: "",
+        });
+      }
+      setOpen(false);
+      toast.success("执行计划已保存");
+    } catch (e) {
+      // 保存失败时保留用户当前输入与弹窗，方便直接改完重试。
+      setError(e instanceof Error ? e.message : "保存失败");
+      toast.error("保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!task) return;
+    setSaving(true);
+    try {
+      const updated = await api.setTaskRunWindow(taskId, null);
+      if (isTaskLike(updated)) {
+        onUpdated(updated);
+      } else {
+        onUpdated({
+          ...task,
+          run_window: null,
+          window_paused: false,
+          window_active: true,
+          window_next_at: "",
+        });
+      }
+      toast.success("执行计划已删除，任务恢复原有运行逻辑");
+    } catch (e) {
+      toast.error(`删除失败：${e instanceof Error ? e.message : "未知错误"}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const togglePause = async () => {
+    if (!task) return;
+    const action = status === "paused" ? "resume" : "pause";
+    setSaving(true);
+    try {
+      await api.controlTask(taskId, action);
+      onUpdated(await api.task(taskId));
+      toast.success(action === "pause" ? "执行计划已暂停（配置保留）" : "执行计划已恢复");
+    } catch (e) {
+      toast.error(`操作失败：${e instanceof Error ? e.message : "未知错误"}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const detail = React.useMemo(() => {
+    if (!window || !mode) return null;
+    if (mode === "weekly") {
+      const days = [...(window.days ?? [])].sort((a, b) => a - b);
+      return {
+        mode,
+        days,
+        dateText:
+          window.from_date || window.to_date
+            ? `${window.from_date || "不限"} 至 ${window.to_date || "不限"}`
+            : "长期有效",
+        timeText: `${(window.start ?? "—").slice(0, 5)} — ${(window.end ?? "—").slice(0, 5)}${
+          isCrossMidnight(window.start, window.end) ? "（次日）" : ""
+        }`,
+      };
+    }
+    const start = splitWall(window.start_at);
+    const end = splitWall(window.end_at);
+    return {
+      mode,
+      days: [] as number[],
+      dateText: `${start.date} 至 ${end.date}`,
+      timeText: `${start.time} — ${end.time}${start.date !== end.date ? "（跨日期）" : ""}`,
+    };
+  }, [window, mode]);
+
+  return (
+    <>
+      <Card>
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <CalendarClockIcon className="size-4 text-violet-500" /> 执行计划
+            <Badge variant="secondary" className={STATUS_META[status].className}>
+              {STATUS_META[status].label}
+            </Badge>
+          </CardTitle>
+          {status !== "unconfigured" && (
+            <div className="flex flex-wrap items-center gap-1">
+              <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={openEditor} disabled={saving}>
+                <PencilIcon className="size-3.5" /> 编辑计划
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                onClick={() => void togglePause()}
+                disabled={saving || (status === "paused" && task?.window_active === false)}
+                title={
+                  status === "paused" && task?.window_active === false ? "当前不在时段内，到点会自动恢复" : undefined
+                }
+              >
+                {status === "paused" ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
+                {status === "paused" ? "恢复" : "暂停"}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                onClick={() => void remove()}
+                disabled={saving}
+              >
+                <Trash2Icon className="size-3.5 text-red-500" /> 删除
+              </Button>
+            </div>
+          )}
+        </CardHeader>
+        <CardContent>
+          {(() => {
+            if (!task) return <p className="text-muted-foreground text-sm">加载中…</p>;
+            if (!window || !detail)
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-muted-foreground text-sm">尚未设置执行计划，任务将按照原有运行逻辑执行。</p>
+                  <Button size="sm" variant="outline" onClick={openEditor}>
+                    <CalendarClockIcon className="size-3.5 text-violet-500" /> 设置执行计划
+                  </Button>
+                </div>
+              );
+            return (
+              <div className="grid grid-cols-1 gap-x-6 gap-y-2.5 sm:grid-cols-2">
+                <InfoRow label="执行模式">
+                  <span className="font-medium">{MODE_LABELS[detail.mode]}</span>
+                </InfoRow>
+                <InfoRow label="有效日期">
+                  <span className="tabular-nums">{detail.dateText}</span>
+                </InfoRow>
+                {detail.mode === "weekly" && (
+                  <InfoRow label="重复日期" className="sm:col-span-2">
+                    {detail.days.length > 0 ? (
+                      detail.days.map((day) => (
+                        <Badge key={day} variant="secondary" className="bg-primary/10 text-primary">
+                          {WEEKDAY_LABELS[day]}
+                        </Badge>
+                      ))
+                    ) : (
+                      <span className="text-muted-foreground">未选择</span>
+                    )}
+                  </InfoRow>
+                )}
+                <InfoRow label="执行时间">
+                  <span className="tabular-nums">{detail.timeText}</span>
+                </InfoRow>
+                <InfoRow label="下次执行">
+                  <span className="tabular-nums">{nextExecutionText(task)}</span>
+                </InfoRow>
+                <InfoRow label="时区" className="sm:col-span-2">
+                  <span className="text-muted-foreground text-xs">
+                    <ClockIcon className="mr-1 inline size-3" />
+                    跟随服务端本地时区（默认 Asia/Shanghai, UTC+08:00）
+                  </span>
+                </InfoRow>
+                {task.window_paused && (
+                  <p className="text-muted-foreground text-xs sm:col-span-2">
+                    时段结束已自动暂停，到点会自行继续；手动暂停的任务不会被自动拉起。
+                  </p>
+                )}
+              </div>
+            );
+          })()}
+        </CardContent>
+      </Card>
+
+      <Dialog open={open} onOpenChange={(next) => (next ? setOpen(true) : closeEditor())}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{window ? "编辑执行计划" : "设置执行计划"}</DialogTitle>
+            <DialogDescription>
+              执行计划由后端调度器执行：时段外自动暂停，到点自动继续。不设置时任务按原有逻辑运行。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex flex-col gap-4">
+            <div className="flex flex-col gap-1.5">
+              <span className="font-medium text-muted-foreground text-xs">执行模式</span>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {MODE_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={draft.mode === option.value}
+                    disabled={saving}
+                    onClick={() => patch({ mode: option.value })}
+                    className={cn(
+                      "rounded-md border px-3 py-2 text-left text-sm transition-colors",
+                      draft.mode === option.value
+                        ? "border-primary bg-primary/5 text-foreground"
+                        : "text-muted-foreground hover:bg-muted",
+                    )}
+                  >
+                    <div className="font-medium">{MODE_LABELS[option.value]}</div>
+                    <div className="mt-0.5 text-muted-foreground text-xs">{option.hint}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {draft.mode === "weekly" ? (
+              <div className="flex flex-col gap-3 rounded-md border p-3">
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-muted-foreground text-xs">重复日期</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {WEEKDAY_OPTIONS.map((day) => {
+                      const selected = draft.days.includes(day);
+                      return (
+                        <button
+                          key={day}
+                          type="button"
+                          aria-pressed={selected}
+                          disabled={saving}
+                          onClick={() => toggleDay(day)}
+                          className={cn(
+                            "h-7 min-w-10 rounded-md border px-2 text-xs transition-colors",
+                            selected
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:bg-muted",
+                          )}
+                        >
+                          {WEEKDAY_LABELS[day]}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      disabled={saving}
+                      className="ml-1 text-muted-foreground text-xs underline underline-offset-2 hover:text-foreground"
+                      onClick={() => patch({ days: [...WORKDAYS] })}
+                    >
+                      工作日
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      className="text-muted-foreground text-xs underline underline-offset-2 hover:text-foreground"
+                      onClick={() => patch({ days: [0, 1, 2, 3, 4, 5, 6] })}
+                    >
+                      每天
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="grid gap-1">
+                    <Label htmlFor="schedule-from" className="text-muted-foreground text-xs">
+                      有效开始日期
+                    </Label>
+                    <Input
+                      id="schedule-from"
+                      type="date"
+                      className="h-8"
+                      disabled={saving}
+                      value={draft.fromDate}
+                      onChange={(e) => patch({ fromDate: e.target.value })}
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label htmlFor="schedule-to" className="text-muted-foreground text-xs">
+                      有效结束日期
+                    </Label>
+                    <Input
+                      id="schedule-to"
+                      type="date"
+                      className="h-8"
+                      disabled={saving}
+                      value={draft.toDate}
+                      onChange={(e) => patch({ toDate: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="grid gap-1">
+                    <Label htmlFor="schedule-start-time" className="text-muted-foreground text-xs">
+                      每日开始时间
+                    </Label>
+                    <Input
+                      id="schedule-start-time"
+                      type="time"
+                      className="h-8"
+                      disabled={saving}
+                      value={draft.startTime}
+                      onChange={(e) => patch({ startTime: e.target.value })}
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label htmlFor="schedule-end-time" className="text-muted-foreground text-xs">
+                      每日结束时间
+                    </Label>
+                    <Input
+                      id="schedule-end-time"
+                      type="time"
+                      className="h-8"
+                      disabled={saving}
+                      value={draft.endTime}
+                      onChange={(e) => patch({ endTime: e.target.value })}
+                    />
+                  </div>
+                </div>
+                <p className="text-muted-foreground text-xs">
+                  日期留空表示长期有效；结束时间早于开始时间表示跨午夜（如 22:00 — 次日 02:00）。
+                </p>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3 rounded-md border p-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="grid gap-1">
+                    <Label htmlFor="schedule-start-at" className="text-muted-foreground text-xs">
+                      开始日期时间
+                    </Label>
+                    <Input
+                      id="schedule-start-at"
+                      type="datetime-local"
+                      className="h-8"
+                      disabled={saving}
+                      value={draft.startAt}
+                      onChange={(e) => patch({ startAt: e.target.value })}
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label htmlFor="schedule-end-at" className="text-muted-foreground text-xs">
+                      结束日期时间
+                    </Label>
+                    <Input
+                      id="schedule-end-at"
+                      type="datetime-local"
+                      className="h-8"
+                      disabled={saving}
+                      value={draft.endAt}
+                      onChange={(e) => patch({ endAt: e.target.value })}
+                    />
+                  </div>
+                </div>
+                <p className="text-muted-foreground text-xs">
+                  {draft.mode === "once"
+                    ? "单次执行窗口，可跨日期；结束时间必须晚于开始时间。"
+                    : "连续时间窗口（如周一 08:00 → 周三 14:00），不是每天重复；当前支持单个区间。"}
+                </p>
+              </div>
+            )}
+
+            <div
+              className="flex items-start gap-1.5 text-muted-foreground text-xs"
+              title="后端按服务端本地时区解释时间；当前版本暂不支持按任务单独指定时区。"
+            >
+              <ClockIcon className="mt-0.5 size-3.5 shrink-0" />
+              <span>时区：跟随服务端本地时区（默认 Asia/Shanghai, UTC+08:00）。时间按服务端时区解释与保存。</span>
+            </div>
+
+            {error && (
+              <p className="text-red-500 text-xs" role="alert">
+                {error}
+              </p>
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={closeEditor} disabled={saving}>
+              取消
+            </Button>
+            <Button onClick={() => void save()} disabled={saving}>
+              {saving ? <Spinner data-icon="inline-start" /> : null}
+              保存计划
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}

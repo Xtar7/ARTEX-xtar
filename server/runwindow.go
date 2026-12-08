@@ -23,14 +23,15 @@ import (
 // 所有时间按服务器本地时区解释，与任务超时、活动时间一致，不做时区换算。
 // 窗口外由调度器自动暂停任务，窗口开始时自动恢复；用户手动暂停的任务不会被自动拉起。
 type RunWindow struct {
-	Mode     string `json:"mode"` // daily | range
-	Days     []int  `json:"days,omitempty"`
-	Start    string `json:"start,omitempty"`     // daily: HH:MM
-	End      string `json:"end,omitempty"`       // daily: HH:MM，小于 Start 表示跨午夜
-	FromDate string `json:"from_date,omitempty"` // daily: 生效起始日 YYYY-MM-DD（含），空=不限
-	ToDate   string `json:"to_date,omitempty"`   // daily: 生效截止日 YYYY-MM-DD（含），空=不限
-	StartAt  string `json:"start_at,omitempty"`  // range: RFC3339
-	EndAt    string `json:"end_at,omitempty"`    // range: RFC3339
+	Mode         string `json:"mode"`                    // daily | range
+	ScheduleMode string `json:"schedule_mode,omitempty"` // UI 模式提示: once | weekly | interval；不参与调度判定
+	Days         []int  `json:"days,omitempty"`
+	Start        string `json:"start,omitempty"`     // daily: HH:MM
+	End          string `json:"end,omitempty"`       // daily: HH:MM，小于 Start 表示跨午夜
+	FromDate     string `json:"from_date,omitempty"` // daily: 生效起始日 YYYY-MM-DD（含），空=不限
+	ToDate       string `json:"to_date,omitempty"`   // daily: 生效截止日 YYYY-MM-DD（含），空=不限
+	StartAt      string `json:"start_at,omitempty"`  // range: RFC3339
+	EndAt        string `json:"end_at,omitempty"`    // range: RFC3339
 
 	// 解析后的派生值，仅进程内使用（json 序列化时被忽略）。
 	startMin int
@@ -44,6 +45,14 @@ type RunWindow struct {
 const (
 	runWindowModeDaily = "daily"
 	runWindowModeRange = "range"
+)
+
+// 执行计划的前端模式提示：仅用于编辑时回显用户选择的呈现方式，
+// 真正的调度行为仍由 Mode（daily/range）决定，避免重复实现调度能力。
+const (
+	scheduleModeOnce     = "once"
+	scheduleModeWeekly   = "weekly"
+	scheduleModeInterval = "interval"
 )
 
 // enforceRunWindows 在每个调度 tick 校正所有配了时段的任务。
@@ -158,8 +167,12 @@ func (w *RunWindow) normalize() error {
 	w.Mode = strings.ToLower(strings.TrimSpace(w.Mode))
 	switch w.Mode {
 	case runWindowModeDaily:
+		w.ScheduleMode = scheduleModeWeekly
 		return w.normalizeDaily()
 	case runWindowModeRange:
+		if w.ScheduleMode != scheduleModeOnce {
+			w.ScheduleMode = scheduleModeInterval
+		}
 		return w.normalizeRange()
 	case "":
 		return fmt.Errorf("运行时段缺少 mode")

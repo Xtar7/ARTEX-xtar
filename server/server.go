@@ -263,6 +263,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
 	m := s.m
+	// Terminal tasks need an explicit revival once their failed intents are
+	// reopened; collect them and admit after every live loop is restored so a
+	// second Run() in the loop below cannot race with startAdmittedTask.
+	revive := make([]*Task, 0)
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
@@ -271,6 +275,17 @@ func (s *Server) restoreTaskRuntimes() {
 		// owns them) so they re-claim instead of spinning forever in the UI.
 		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
 			log.Printf("[engine] task %s 重置 %d 个残留 running 意图为 open", t.ID, n)
+		}
+		// A fresh process is a natural retry boundary: intents blocked by a
+		// transient refusal or exhausted by an LLM/turn/timeout error get another
+		// chance. 'stopped' is deliberately excluded by the store helper.
+		if n, err := t.Store.ReopenFailedIntentsOnRestart(); err != nil {
+			log.Printf("[engine] task %s 重启恢复失败意图失败: %v", t.ID, err)
+		} else if n > 0 {
+			log.Printf("[engine] task %s 重启后重开 %d 条 blocked/exhausted 意图", t.ID, n)
+			if isTerminalStatus(lifecycle.Status) && !lifecycle.Paused {
+				revive = append(revive, t)
+			}
 		}
 		if lifecycle.Paused {
 			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
@@ -290,6 +305,9 @@ func (s *Server) restoreTaskRuntimes() {
 		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
 			s.engine.Run(s.ctx, t)
 		}
+	}
+	for _, t := range revive {
+		s.reviveTask(t)
 	}
 }
 

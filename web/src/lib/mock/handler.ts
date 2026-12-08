@@ -1503,6 +1503,16 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const task = mockTasks.find((item) => item.id === seg[1]);
     return { id: seg[1], paused: Boolean(task?.paused), queued: Boolean(task?.queued), status: task?.status ?? "" };
   }
+  if (seg[0] === "tasks" && seg.length === 3 && seg[2] === "run-window" && m === "PUT") {
+    const task = mockTasks.find((item) => item.id === seg[1]);
+    if (!task) throw new Error("任务不存在");
+    task.run_window = (b.run_window ?? null) as Task["run_window"];
+    // 演示模式不做真实时段判定，按"当前可用"回显，便于预览配置交互。
+    task.window_paused = false;
+    task.window_active = true;
+    task.window_next_at = "";
+    return publicMockTask(task);
+  }
   if (seg[0] === "tasks" && seg[2] === "chat" && seg[3] === "status") return { running: false };
   if (seg[0] === "tasks" && seg[2] === "chat" && seg[3] === "stop") return { status: "stopped" };
   if (path === "/active") {
