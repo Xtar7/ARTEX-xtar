@@ -19,6 +19,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Autumn-27/norma/transcript"
 	"github.com/Xtar7/ARTEX-xtar/agent"
 	"github.com/Xtar7/ARTEX-xtar/db"
 	"github.com/Xtar7/ARTEX-xtar/intercept"
@@ -26,9 +29,6 @@ import (
 	"github.com/Xtar7/ARTEX-xtar/llmrec"
 	"github.com/Xtar7/ARTEX-xtar/report"
 	"github.com/Xtar7/ARTEX-xtar/traffic"
-	"github.com/Autumn-27/norma/llm"
-	actool "github.com/Autumn-27/norma/tool"
-	"github.com/Autumn-27/norma/transcript"
 )
 
 // BuildVersion is the backend application version, injected from cmd/artex at
@@ -263,29 +263,17 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
 	m := s.m
-	// Terminal tasks need an explicit revival once their failed intents are
-	// reopened; collect them and admit after every live loop is restored so a
-	// second Run() in the loop below cannot race with startAdmittedTask.
-	revive := make([]*Task, 0)
-	// reload tasks persisted on disk so the task list survives a restart, and
-	// restore persisted paused state (so a task paused before restart stays paused).
+	// 重启只做两件"恢复现场"的事：把崩溃时残留的 running 意图归位为 open，
+	// 以及把重启前就暂停的任务重新打上引擎暂停标记。
+	// 不在这里重开 blocked/exhausted 意图，也不复活终态任务——重跑失败意图是
+	// 单任务级操作（任务详情的「单条重跑 / 全部重跑」），不能在系统启动时对所有
+	// 任务一视同仁地开跑，否则会把用户暂停的任务、已结束的任务一起拉起来。
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
 		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
 			log.Printf("[engine] task %s 重置 %d 个残留 running 意图为 open", t.ID, n)
-		}
-		// A fresh process is a natural retry boundary: intents blocked by a
-		// transient refusal or exhausted by an LLM/turn/timeout error get another
-		// chance. 'stopped' is deliberately excluded by the store helper.
-		if n, err := t.Store.ReopenFailedIntentsOnRestart(); err != nil {
-			log.Printf("[engine] task %s 重启恢复失败意图失败: %v", t.ID, err)
-		} else if n > 0 {
-			log.Printf("[engine] task %s 重启后重开 %d 条 blocked/exhausted 意图", t.ID, n)
-			if isTerminalStatus(lifecycle.Status) && !lifecycle.Paused {
-				revive = append(revive, t)
-			}
 		}
 		if lifecycle.Paused {
 			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
@@ -296,19 +284,34 @@ func (s *Server) restoreTaskRuntimes() {
 			s.engine.startDeadlineCoordinator(s.ctx, t)
 		}
 	}
-	// Restore every task that had already been admitted before shutdown. Starting
-	// only the active UI task left other non-queued tasks counted as concurrency
-	// occupants without live loops, which could permanently block the persistent
-	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
+	// 只恢复重启前"确实在跑"的任务：非终态、未暂停、未排队、且当前在运行时段内。
+	// 暂停的任务保持暂停（用户手动暂停或时段自动暂停都一样），由用户 resume 或
+	// enforceRunWindows 在窗口开始时再拉起；时段外不启 loop，避免先领意图后暂停。
 	for _, t := range m.List() {
-		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		if shouldRestoreRunLoop(t.lifecycleSnapshot(), time.Now()) {
 			s.engine.Run(s.ctx, t)
+			continue
+		}
+		// 时段外的任务当场按窗口规则暂停并打 window_paused 标记，
+		// 免得它既没有 worker loop、又顶着 running 状态直到下个 tick。
+		// 到窗口开始时 enforceRunWindows 会 resume 它（走正常准入路径启 loop）。
+		lifecycle := t.lifecycleSnapshot()
+		if lifecycle.RunWindow != nil && !lifecycle.Paused && !lifecycle.Queued &&
+			!isTerminalStatus(lifecycle.Status) && !lifecycle.RunWindow.ActiveAt(time.Now()) {
+			s.enforceTaskRunWindow(t)
 		}
 	}
-	for _, t := range revive {
-		s.reviveTask(t)
+}
+
+// shouldRestoreRunLoop 判断重启后是否该为一个任务重启 planner/worker 循环。
+// 只有重启前"确实在跑"的任务才恢复：终态、暂停、排队中的都保持原状，
+// 运行时段外的不启 loop（否则 worker 会先领意图，等下个 tick 才被时段暂停）。
+// 暂停任务由用户 resume 或 enforceRunWindows 在窗口开始时恢复，这里不插手。
+func shouldRestoreRunLoop(lifecycle taskLifecycleState, now time.Time) bool {
+	if lifecycle.Queued || lifecycle.Paused || isTerminalStatus(lifecycle.Status) {
+		return false
 	}
+	return lifecycle.RunWindow == nil || lifecycle.RunWindow.ActiveAt(now)
 }
 
 // agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited,
