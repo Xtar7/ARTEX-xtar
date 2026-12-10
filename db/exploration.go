@@ -356,6 +356,10 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 // saving an execution plan whose window is already active) — never a global scan at
 // startup, which would drag paused/finished tasks back to life.
 // 'stopped' (user stop / task-completion cleanup) and 'done' stay untouched.
+//
+// NOTE: automatic reopen paths now use ListStalledIntentIDs + ReopenIntent so
+// quota-blocked intents can be excluded. This batch helper is kept for explicit
+// callers/tests that intentionally want every failed intent regardless of reason.
 func (s *ExplorationStore) ReopenFailedIntents() (int64, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state='open', completed_at=NULL, blocked_reason=NULL
@@ -365,6 +369,32 @@ WHERE exploration_id=$1 AND kind='intent' AND state IN ('blocked','exhausted')`,
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// ListStalledIntentIDs returns THIS exploration's failed intents that are safe
+// for a scheduled fallback retry: 'blocked' (execution error) or 'exhausted'
+// (budget/timeout), excluding those blocked by a known external condition such
+// as llm_quota_exhausted. Those must stay parked until their own recovery path
+// (ReopenIntentsByBlockedReason) fires — reopening them here would both burn
+// resources on every tick and erase the reason that path depends on.
+func (s *ExplorationStore) ListStalledIntentIDs(excludeReason string) ([]int64, error) {
+	rows, err := s.db.Query(`SELECT id FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('blocked','exhausted')
+  AND COALESCE(blocked_reason,'') <> $2
+ORDER BY id`, s.expID, excludeReason)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {

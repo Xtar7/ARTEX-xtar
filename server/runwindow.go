@@ -76,6 +76,10 @@ func (s *Server) enforceTaskRunWindow(t *Task) {
 	}
 	if lifecycle.RunWindow.ActiveAt(time.Now()) {
 		if !lifecycle.Paused || !lifecycle.WindowPaused {
+			// 时段内、任务在跑：仍可能出现「引擎探索中却无进行中意图」——本轮 worker
+			// 把意图跑成 blocked/exhausted 后 frontier 被抽干，planner 只在心跳里空转。
+			// 这里按任务兜底重开一次失败意图（带节流），不必等下一次时段边界。
+			s.retryStalledIntents(t)
 			return
 		}
 		// 一个运行时段开始 = 这一轮执行计划的新一轮运行。先把本任务上次没跑成的意图
@@ -115,16 +119,25 @@ func windowAllowsRunNow(t *Task) bool {
 // retryFailedIntents 把本任务上一轮没跑成的意图（blocked 执行出错 / exhausted 预算耗尽）
 // 置回 open，让 worker 在恢复后立刻有活可干。返回重开的条数。
 // 作用域严格限定在传入的这一个任务上（SQL 带 exploration_id），绝不做全局遍历。
+// 额度耗尽（llm_quota_exhausted）等已知外因的意图不在这里重开——它们由
+// ReopenIntentsByBlockedReason 在额度恢复时精确重开；盲目重开既会清掉恢复路径
+// 依赖的 blocked_reason，又会在额度没恢复时反复拉起、白烧资源。
 // 只在「新一轮运行开始」这类边界调用，不要放进每个 tick，否则会把一直失败的意图
 // 反复重开成 LLM 重试风暴。
 func (s *Server) retryFailedIntents(t *Task, trigger string) int64 {
 	if t == nil || t.Store == nil {
 		return 0
 	}
-	n, err := t.Store.ReopenFailedIntents()
+	ids, err := t.Store.ListStalledIntentIDs(db.IntentBlockedLLMQuota)
 	if err != nil {
-		log.Printf("[run-window] 任务 #%s 重开未完成意图失败: %v", t.ID, err)
+		log.Printf("[run-window] 任务 #%s 查询未完成意图失败: %v", t.ID, err)
 		return 0
+	}
+	n := int64(0)
+	for _, id := range ids {
+		if ok, err := t.Store.ReopenIntent(id); err == nil && ok {
+			n++
+		}
 	}
 	if n <= 0 {
 		return 0
@@ -133,6 +146,76 @@ func (s *Server) retryFailedIntents(t *Task, trigger string) int64 {
 	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
 		Summary: fmt.Sprintf("%s：重开 %d 条未完成意图重跑", trigger, n)})
 	return n
+}
+
+// stalledIntentRetryMinInterval 是「时段内无在跑意图」兜底重开的最小间隔。
+// 调度器每 5 秒 tick 一次，短心跳任务还可能频繁唤醒 planner，没有节流就会把
+// 一个持续失败的意图反复拉起，变成 LLM 重试风暴。
+const stalledIntentRetryMinInterval = 2 * time.Minute
+
+// retryStalledIntents 处理时段内持续运行时被抽干的 frontier：任务没有暂停/排队、
+// 也没有任何 open/running 意图，却还挂着 blocked/exhausted 时，按任务重开这些失败
+// 意图并唤醒 planner。四重保护，避免"兜底太多"：
+//   1. 只在 frontier 真的抽干时动手；
+//   2. 每个任务至少隔 stalledIntentRetryMinInterval 才检查一次；
+//   3. 每条意图一生只兜底一次（stalledRetried 记住已给过机会的 id），
+//      再次失败就留在原地等人处理，不会每 tick 反复烧 LLM；
+//   4. 额度耗尽（llm_quota_exhausted）等已知外因的意图完全不碰——它们由
+//      ReopenIntentsByBlockedReason 在额度恢复时精确重开，兜底重开会连
+//      blocked_reason 一起清掉，等于把那条恢复路径的钥匙扔了。
+// 只在当前任务的 Store 上操作，绝不跨任务扫描；stopped/done 也不碰。
+func (s *Server) retryStalledIntents(t *Task) {
+	if t == nil || t.Store == nil || s.engine.IsPaused(t.ID) || s.engine.IsDeleting(t.ID) {
+		return
+	}
+	lifecycle := t.lifecycleSnapshot()
+	if lifecycle.RunWindow == nil || isTerminalStatus(lifecycle.Status) ||
+		lifecycle.Paused || lifecycle.Queued || !lifecycle.RunWindow.ActiveAt(time.Now()) {
+		return
+	}
+	// 先过节流再查库：调度器每 5 秒对所有任务 tick 一遍，无脑先查 HasActiveIntent
+	// 会让每张任务卡片每 tick 都打一次数据库。
+	s.stalledRetryMu.Lock()
+	last, seen := s.stalledRetryAt[t.ID]
+	if seen && time.Since(last) < stalledIntentRetryMinInterval {
+		s.stalledRetryMu.Unlock()
+		return
+	}
+	s.stalledRetryAt[t.ID] = time.Now()
+	s.stalledRetryMu.Unlock()
+
+	// 还有 open/running 意图说明 worker 有活干，不是"抽干"状态。
+	if active, err := t.Store.HasActiveIntent(); err != nil || active {
+		return
+	}
+	// 只挑「纯执行出错/预算耗尽」的意图，额度耗尽等已知外因交给原恢复路径。
+	ids, err := t.Store.ListStalledIntentIDs(db.IntentBlockedLLMQuota)
+	if err != nil || len(ids) == 0 {
+		return
+	}
+	s.stalledRetryMu.Lock()
+	var todo []int64
+	for _, id := range ids {
+		if !s.stalledRetried[id] {
+			s.stalledRetried[id] = true
+			todo = append(todo, id)
+		}
+	}
+	s.stalledRetryMu.Unlock()
+
+	reopened := 0
+	for _, id := range todo {
+		if ok, err := t.Store.ReopenIntent(id); err == nil && ok {
+			reopened++
+		}
+	}
+	if reopened == 0 {
+		return
+	}
+	log.Printf("[run-window] 任务 #%s 时段内无在跑意图：兜底重开 %d 条执行出错意图（每条仅一次）", t.ID, reopened)
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: fmt.Sprintf("时段内无在跑意图：重开 %d 条执行出错意图（每条仅一次）", reopened)})
+	t.Notify()
 }
 
 // scheduledCycleStartable 判断「此刻保存执行计划」是否等同开了一轮新的执行：

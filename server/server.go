@@ -119,6 +119,16 @@ type Server struct {
 	archiveWake chan struct{}
 	archiveWG   sync.WaitGroup
 	side        *sideQuestionState
+
+	// stalledRetryAt throttles the run-window fallback that reopens a task's failed
+	// intents while it keeps running inside an active window. stalledRetried holds
+	// the intent ids the fallback already gave a second chance to, so one intent
+	// can never be auto-retried twice (a genuinely broken intent stays parked for
+	// a human rerun instead of burning LLM calls every tick). Both are keyed to a
+	// single task's intents; no cross-task scanning.
+	stalledRetryMu sync.Mutex
+	stalledRetryAt map[string]time.Time
+	stalledRetried map[int64]bool
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -150,7 +160,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
+		stalledRetryAt: map[string]time.Time{}, stalledRetried: map[int64]bool{}}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。

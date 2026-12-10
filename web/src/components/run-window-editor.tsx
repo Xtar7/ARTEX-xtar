@@ -1,6 +1,6 @@
 "use client";
 
-import { Input } from "@/components/ui/input";
+import { DatePicker, DateTimePicker, TimePicker } from "@/components/schedule-pickers";
 import { Label } from "@/components/ui/label";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import type { TaskRunWindow } from "@/lib/types";
@@ -162,60 +162,56 @@ export function RunWindowEditor({
           </div>
 
           <div className="flex flex-wrap items-end gap-2">
-            <div className="grid gap-1">
+            <div className="grid w-36 gap-1">
               <Label htmlFor={`${idPrefix}-start`} className="text-muted-foreground text-xs">
                 开始
               </Label>
-              <Input
+              <TimePicker
                 id={`${idPrefix}-start`}
-                type="time"
-                className="h-8 w-32"
                 disabled={disabled}
                 value={value.start ?? ""}
-                onChange={(e) => patch({ start: e.target.value })}
+                onChange={(next) => patch({ start: next })}
               />
             </div>
-            <div className="grid gap-1">
+            <div className="grid w-36 gap-1">
               <Label htmlFor={`${idPrefix}-end`} className="text-muted-foreground text-xs">
                 结束
               </Label>
-              <Input
+              <TimePicker
                 id={`${idPrefix}-end`}
-                type="time"
-                className="h-8 w-32"
                 disabled={disabled}
                 value={value.end ?? ""}
-                onChange={(e) => patch({ end: e.target.value })}
+                onChange={(next) => patch({ end: next })}
               />
             </div>
             <p className="text-muted-foreground pb-1.5 text-xs">结束早于开始表示跨午夜（如 22:00–02:00）。</p>
           </div>
 
           <div className="flex flex-wrap items-end gap-2">
-            <div className="grid gap-1">
+            <div className="grid w-44 gap-1">
               <Label htmlFor={`${idPrefix}-from`} className="text-muted-foreground text-xs">
                 生效起（可选）
               </Label>
-              <Input
+              <DatePicker
                 id={`${idPrefix}-from`}
-                type="date"
-                className="h-8 w-40"
                 disabled={disabled}
+                clearable
+                placeholder="不限"
                 value={value.from_date ?? ""}
-                onChange={(e) => patch({ from_date: e.target.value })}
+                onChange={(next) => patch({ from_date: next })}
               />
             </div>
-            <div className="grid gap-1">
+            <div className="grid w-44 gap-1">
               <Label htmlFor={`${idPrefix}-to`} className="text-muted-foreground text-xs">
                 生效止（可选）
               </Label>
-              <Input
+              <DatePicker
                 id={`${idPrefix}-to`}
-                type="date"
-                className="h-8 w-40"
                 disabled={disabled}
+                clearable
+                placeholder="不限"
                 value={value.to_date ?? ""}
-                onChange={(e) => patch({ to_date: e.target.value })}
+                onChange={(next) => patch({ to_date: next })}
               />
             </div>
             <p className="text-muted-foreground pb-1.5 text-xs">留空 = 长期生效；填上就是「本周内」这类限定。</p>
@@ -226,30 +222,26 @@ export function RunWindowEditor({
       {value?.mode === "range" && (
         <div className="flex flex-col gap-2 rounded-md border p-3">
           <div className="flex flex-wrap items-end gap-2">
-            <div className="grid gap-1">
+            <div className="grid w-60 gap-1">
               <Label htmlFor={`${idPrefix}-start-at`} className="text-muted-foreground text-xs">
                 开始
               </Label>
-              <Input
+              <DateTimePicker
                 id={`${idPrefix}-start-at`}
-                type="datetime-local"
-                className="h-8 w-56"
                 disabled={disabled}
                 value={rfc3339ToLocalInput(value.start_at)}
-                onChange={(e) => patch({ start_at: localInputToRFC3339(e.target.value) })}
+                onChange={(next) => patch({ start_at: localInputToRFC3339(next) })}
               />
             </div>
-            <div className="grid gap-1">
+            <div className="grid w-60 gap-1">
               <Label htmlFor={`${idPrefix}-end-at`} className="text-muted-foreground text-xs">
                 结束
               </Label>
-              <Input
+              <DateTimePicker
                 id={`${idPrefix}-end-at`}
-                type="datetime-local"
-                className="h-8 w-56"
                 disabled={disabled}
                 value={rfc3339ToLocalInput(value.end_at)}
-                onChange={(e) => patch({ end_at: localInputToRFC3339(e.target.value) })}
+                onChange={(next) => patch({ end_at: localInputToRFC3339(next) })}
               />
             </div>
           </div>

@@ -295,6 +295,68 @@ func TestNodesPageQueryMatchesID(t *testing.T) {
 	}
 }
 
+// ListStalledIntentIDs 只返回可自动重试的失败意图：额度耗尽等已知外因必须留给
+// 自己的恢复路径，不能在这里被兜底重开（否则会清掉 blocked_reason）。
+func TestListStalledIntentIDsExcludesQuota(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	expID, err := d.CreateExploration("stalled retry", "排除额度耗尽意图")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	store := d.Exploration(expID)
+
+	add := func(state, reason string) int64 {
+		id, addErr := store.AddIntent(map[string]any{"summary": state + "/" + reason}, 1, nil, "planner")
+		if addErr != nil {
+			t.Fatal(addErr)
+		}
+		if setErr := store.SetNodeState(id, state); setErr != nil {
+			t.Fatal(setErr)
+		}
+		if reason != "" {
+			if setErr := store.SetIntentBlockedReason(id, reason); setErr != nil {
+				t.Fatal(setErr)
+			}
+		}
+		return id
+	}
+	plainBlocked := add("blocked", "")
+	quotaBlocked := add("blocked", IntentBlockedLLMQuota)
+	exhausted := add("exhausted", "")
+	otherReason := add("blocked", "network_unavailable")
+	_ = add("stopped", "")
+	_ = add("done", "")
+	_ = add("open", "")
+
+	ids, err := store.ListStalledIntentIDs(IntentBlockedLLMQuota)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// network_unavailable 是有 reason 的执行错误，兜底仍应给出一次重试机会；
+	// 只有额度耗尽这一种已知外因被排除。
+	want := map[int64]bool{plainBlocked: true, exhausted: true, otherReason: true}
+	if len(ids) != len(want) {
+		t.Fatalf("stalled ids=%v, want %d items (plain blocked + exhausted + other reason)", ids, len(want))
+	}
+	got := map[int64]bool{}
+	for _, id := range ids {
+		got[id] = true
+	}
+	if got[quotaBlocked] {
+		t.Fatalf("额度耗尽意图 %d 不应出现在兜底列表里: %v", quotaBlocked, ids)
+	}
+	for id := range want {
+		if !got[id] {
+			t.Fatalf("意图 %d 应出现在兜底列表里，实际 %v", id, ids)
+		}
+	}
+}
+
 // ReopenFailedIntents 是任务级的「新一轮运行前重试」：只重开 blocked/exhausted，
 // 不碰 done/stopped/open/running，且作用域限于本 exploration（不跨任务）。
 func TestReopenFailedIntents(t *testing.T) {
