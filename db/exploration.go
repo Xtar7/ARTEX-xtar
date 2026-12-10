@@ -348,6 +348,25 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 	return n, nil
 }
 
+// ReopenFailedIntents flips THIS exploration's not-successfully-finished intents
+// ('blocked' = execution error, 'exhausted' = budget/timeout cut) back to 'open' so
+// the next run cycle re-claims them; graph writes they already produced stay.
+// It is the task-scoped counterpart of ReopenBlockedIntents: every caller must be
+// scoped to ONE task's run cycle (e.g. a scheduled run window opening, or the user
+// saving an execution plan whose window is already active) — never a global scan at
+// startup, which would drag paused/finished tasks back to life.
+// 'stopped' (user stop / task-completion cleanup) and 'done' stay untouched.
+func (s *ExplorationStore) ReopenFailedIntents() (int64, error) {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='open', completed_at=NULL, blocked_reason=NULL
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('blocked','exhausted')`, s.expID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	// terminal states stamp completed_at; reopening (back to open/running) clears it.
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"

@@ -294,3 +294,79 @@ func TestNodesPageQueryMatchesID(t *testing.T) {
 		t.Fatalf("non-existent id: total=%d nodes=%+v, want empty", total, nodes)
 	}
 }
+
+// ReopenFailedIntents 是任务级的「新一轮运行前重试」：只重开 blocked/exhausted，
+// 不碰 done/stopped/open/running，且作用域限于本 exploration（不跨任务）。
+func TestReopenFailedIntents(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	expID, err := d.CreateExploration("scheduled retry", "只重开本任务的失败意图")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	store := d.Exploration(expID)
+
+	states := []string{"blocked", "exhausted", "stopped", "done", "open", "running"}
+	ids := make(map[string]int64, len(states))
+	for _, state := range states {
+		id, addErr := store.AddIntent(map[string]any{"summary": state}, 1, nil, "planner")
+		if addErr != nil {
+			t.Fatal(addErr)
+		}
+		if setErr := store.SetNodeState(id, state); setErr != nil {
+			t.Fatal(setErr)
+		}
+		ids[state] = id
+	}
+	if setErr := store.SetIntentBlockedReason(ids["blocked"], "transient refusal"); setErr != nil {
+		t.Fatal(setErr)
+	}
+
+	n, err := store.ReopenFailedIntents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("reopened=%d, want 2 (blocked+exhausted)", n)
+	}
+	for _, state := range []string{"blocked", "exhausted"} {
+		node, getErr := store.GetNode(ids[state])
+		if getErr != nil || node == nil || node.State != "open" {
+			t.Fatalf("%s: node=%+v err=%v, want open", state, node, getErr)
+		}
+		if node.BlockedReason != "" {
+			t.Fatalf("%s: blocked reason should be cleared, got %q", state, node.BlockedReason)
+		}
+	}
+	for _, state := range []string{"stopped", "done", "open", "running"} {
+		node, getErr := store.GetNode(ids[state])
+		if getErr != nil || node == nil || node.State != state {
+			t.Fatalf("%s: node=%+v err=%v, want unchanged %q", state, node, getErr, state)
+		}
+	}
+
+	// 另一个任务里的 blocked 意图不受影响：重开必须限定在本任务。
+	otherExp, err := d.CreateExploration("other", "别的任务")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, otherExp)
+	otherStore := d.Exploration(otherExp)
+	otherID, err := otherStore.AddIntent(map[string]any{"summary": "other blocked"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := otherStore.SetNodeState(otherID, "blocked"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReopenFailedIntents(); err != nil {
+		t.Fatal(err)
+	}
+	if node, err := otherStore.GetNode(otherID); err != nil || node == nil || node.State != "blocked" {
+		t.Fatalf("其它任务的 blocked 意图被误重开: node=%+v err=%v", node, err)
+	}
+}

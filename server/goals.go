@@ -35,6 +35,18 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 		s.seedFirstIntent(t)
 	}
 	s.engine.decInflight(t.ID)
+	// 配了执行计划但此刻不在时段内：种子已落库(目标资产 + 根节点血缘)，但先不拆目标、
+	// 不启引擎，直接按「时段暂停」打标。到窗口开始时由调度器走正常 resume 准入拉起
+	// (那时 resumeAdmissionMode 会判成 bootstrap，才做目标拆解)。
+	// 否则时段外建任务会先白烧一轮 planner + 目标拆解，要等下一个 tick 才被暂停。
+	//
+	// 这里只写服务端日志、不写 activity：时段外建出来的任务应该是"干净的一张白纸"，
+	// 卡片上已有「已暂停 / 执行计划 / 下次执行」三处说明，播报板再塞一条系统消息只是噪音。
+	if !windowAllowsRunNow(t) {
+		log.Printf("[run-window] task %s 建于运行时段外，已按执行计划暂停，等待窗口开启", t.ID)
+		s.enforceTaskRunWindow(t)
+		return
+	}
 	if _, err := s.admitTask(t, "bootstrap"); err != nil {
 		log.Printf("[concurrency] task %s 启动失败: %v", t.ID, err)
 	}

@@ -5,6 +5,7 @@ import * as React from "react";
 import { CalendarClockIcon, ClockIcon, PauseIcon, PencilIcon, PlayIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { DatePicker, DateTimePicker, TimePicker } from "@/components/schedule-pickers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,8 +17,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
 import type { Task, TaskRunWindow } from "@/lib/types";
@@ -197,6 +196,54 @@ function InfoRow({ label, children, className }: { label: string; children: Reac
 
 function isTaskLike(value: unknown): value is Task {
   return !!value && typeof value === "object" && "id" in value && "status" in value;
+}
+
+// 弹窗里每个字段的「标题 + 控件 + 可选说明」，统一间距，避免各段自己写一套。
+function FieldBlock({
+  label,
+  hint,
+  children,
+  className,
+}: {
+  label: string;
+  hint?: React.ReactNode;
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={cn("flex min-w-0 flex-col gap-1.5", className)}>
+      <div className="font-medium text-muted-foreground text-xs">{label}</div>
+      {children}
+      {hint ? <div className="text-[11px] text-muted-foreground">{hint}</div> : null}
+    </div>
+  );
+}
+
+// 把当前草稿翻译成一句人话，放在弹窗底部做「保存前确认」——
+// 时间区间、跨午夜/跨日期、有效期一次看全，不用回头核对四个输入框。
+function draftSummary(d: ScheduleDraft): string {
+  if (d.mode === "weekly") {
+    const days = [...d.days]
+      .sort((a, b) => a - b)
+      .map((day) => WEEKDAY_LABELS[day])
+      .join("、");
+    const span = d.fromDate || d.toDate ? `${d.fromDate || "不限"} 至 ${d.toDate || "不限"}` : "长期有效";
+    if (!days) return "尚未选择重复日期";
+    if (!d.startTime || !d.endTime) return `${days} · 尚未填写时间`;
+    const cross = d.startTime > d.endTime ? "（次日）" : "";
+    return `${days} ${d.startTime} — ${d.endTime}${cross} · ${span}`;
+  }
+  if (!d.startAt || !d.endAt) return "尚未填写开始与结束时间";
+  const start = d.startAt.replace("T", " ");
+  const end = d.endAt.replace("T", " ");
+  const from = new Date(d.startAt).getTime();
+  const to = new Date(d.endAt).getTime();
+  let extra = "";
+  if (Number.isFinite(from) && Number.isFinite(to) && to > from) {
+    const hours = Math.round(((to - from) / 3600_000) * 10) / 10;
+    extra = hours >= 48 ? ` · 共 ${Math.round((hours / 24) * 10) / 10} 天` : ` · 共 ${hours} 小时`;
+  }
+  return `${start} → ${end}${extra}`;
 }
 
 function nextExecutionText(task: Task | null): string {
@@ -450,172 +497,156 @@ export function ExecutionScheduleCard({
           </DialogHeader>
 
           <div className="flex flex-col gap-4">
-            <div className="flex flex-col gap-1.5">
-              <span className="font-medium text-muted-foreground text-xs">执行模式</span>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                {MODE_OPTIONS.map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    aria-pressed={draft.mode === option.value}
-                    disabled={saving}
-                    onClick={() => patch({ mode: option.value })}
-                    className={cn(
-                      "rounded-md border px-3 py-2 text-left text-sm transition-colors",
-                      draft.mode === option.value
-                        ? "border-primary bg-primary/5 text-foreground"
-                        : "text-muted-foreground hover:bg-muted",
-                    )}
-                  >
-                    <div className="font-medium">{MODE_LABELS[option.value]}</div>
-                    <div className="mt-0.5 text-muted-foreground text-xs">{option.hint}</div>
-                  </button>
-                ))}
+            {/* 执行模式：分段控件 + 一行说明，比三张说明卡片更紧凑。 */}
+            <FieldBlock label="执行模式" hint={MODE_OPTIONS.find((option) => option.value === draft.mode)?.hint}>
+              <div className="grid grid-cols-3 gap-1 rounded-lg bg-muted/60 p-1">
+                {MODE_OPTIONS.map((option) => {
+                  const selected = draft.mode === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      aria-pressed={selected}
+                      disabled={saving}
+                      onClick={() => patch({ mode: option.value })}
+                      className={cn(
+                        "rounded-md px-2 py-1.5 text-xs font-medium transition-all",
+                        selected
+                          ? "bg-background text-foreground shadow-sm ring-1 ring-foreground/5"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {MODE_LABELS[option.value]}
+                    </button>
+                  );
+                })}
               </div>
+            </FieldBlock>
+
+            <div className="flex flex-col gap-4 rounded-xl border bg-muted/20 p-4">
+              {draft.mode === "weekly" ? (
+                <>
+                  <FieldBlock label="重复日期">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {WEEKDAY_OPTIONS.map((day) => {
+                        const selected = draft.days.includes(day);
+                        return (
+                          <button
+                            key={day}
+                            type="button"
+                            aria-pressed={selected}
+                            disabled={saving}
+                            onClick={() => toggleDay(day)}
+                            className={cn(
+                              "h-7 min-w-10 rounded-full border px-2.5 text-xs transition-colors",
+                              selected
+                                ? "border-primary bg-primary text-primary-foreground shadow-sm"
+                                : "border-transparent bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
+                            )}
+                          >
+                            {WEEKDAY_LABELS[day]}
+                          </button>
+                        );
+                      })}
+                      <span className="mx-1 h-4 w-px bg-border" />
+                      <button
+                        type="button"
+                        disabled={saving}
+                        className="text-muted-foreground text-xs underline underline-offset-2 hover:text-foreground"
+                        onClick={() => patch({ days: [...WORKDAYS] })}
+                      >
+                        工作日
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        className="text-muted-foreground text-xs underline underline-offset-2 hover:text-foreground"
+                        onClick={() => patch({ days: [0, 1, 2, 3, 4, 5, 6] })}
+                      >
+                        每天
+                      </button>
+                    </div>
+                  </FieldBlock>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <FieldBlock label="有效开始日期" hint="留空表示不限">
+                      <DatePicker
+                        id="schedule-from"
+                        value={draft.fromDate}
+                        disabled={saving}
+                        clearable
+                        placeholder="不限（长期有效）"
+                        onChange={(next) => patch({ fromDate: next })}
+                      />
+                    </FieldBlock>
+                    <FieldBlock label="有效结束日期" hint="留空表示不限">
+                      <DatePicker
+                        id="schedule-to"
+                        value={draft.toDate}
+                        disabled={saving}
+                        clearable
+                        placeholder="不限（长期有效）"
+                        onChange={(next) => patch({ toDate: next })}
+                      />
+                    </FieldBlock>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <FieldBlock label="每日开始时间">
+                      <TimePicker
+                        id="schedule-start-time"
+                        value={draft.startTime}
+                        disabled={saving}
+                        onChange={(next) => patch({ startTime: next })}
+                      />
+                    </FieldBlock>
+                    <FieldBlock label="每日结束时间" hint="早于开始时间即表示跨午夜">
+                      <TimePicker
+                        id="schedule-end-time"
+                        value={draft.endTime}
+                        disabled={saving}
+                        onChange={(next) => patch({ endTime: next })}
+                      />
+                    </FieldBlock>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <FieldBlock label="开始日期时间">
+                      <DateTimePicker
+                        id="schedule-start-at"
+                        value={draft.startAt}
+                        disabled={saving}
+                        onChange={(next) => patch({ startAt: next })}
+                      />
+                    </FieldBlock>
+                    <FieldBlock label="结束日期时间" hint="必须晚于开始时间">
+                      <DateTimePicker
+                        id="schedule-end-at"
+                        value={draft.endAt}
+                        disabled={saving}
+                        onChange={(next) => patch({ endAt: next })}
+                      />
+                    </FieldBlock>
+                  </div>
+                  <p className="text-muted-foreground text-xs">
+                    {draft.mode === "once"
+                      ? "单次执行窗口，可跨日期。"
+                      : "连续时间窗口（如周一 08:00 → 周三 14:00），不是每天重复；当前支持单个区间。"}
+                  </p>
+                </>
+              )}
             </div>
 
-            {draft.mode === "weekly" ? (
-              <div className="flex flex-col gap-3 rounded-md border p-3">
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-muted-foreground text-xs">重复日期</span>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {WEEKDAY_OPTIONS.map((day) => {
-                      const selected = draft.days.includes(day);
-                      return (
-                        <button
-                          key={day}
-                          type="button"
-                          aria-pressed={selected}
-                          disabled={saving}
-                          onClick={() => toggleDay(day)}
-                          className={cn(
-                            "h-7 min-w-10 rounded-md border px-2 text-xs transition-colors",
-                            selected
-                              ? "border-primary bg-primary text-primary-foreground"
-                              : "text-muted-foreground hover:bg-muted",
-                          )}
-                        >
-                          {WEEKDAY_LABELS[day]}
-                        </button>
-                      );
-                    })}
-                    <button
-                      type="button"
-                      disabled={saving}
-                      className="ml-1 text-muted-foreground text-xs underline underline-offset-2 hover:text-foreground"
-                      onClick={() => patch({ days: [...WORKDAYS] })}
-                    >
-                      工作日
-                    </button>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      className="text-muted-foreground text-xs underline underline-offset-2 hover:text-foreground"
-                      onClick={() => patch({ days: [0, 1, 2, 3, 4, 5, 6] })}
-                    >
-                      每天
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="grid gap-1">
-                    <Label htmlFor="schedule-from" className="text-muted-foreground text-xs">
-                      有效开始日期
-                    </Label>
-                    <Input
-                      id="schedule-from"
-                      type="date"
-                      className="h-8"
-                      disabled={saving}
-                      value={draft.fromDate}
-                      onChange={(e) => patch({ fromDate: e.target.value })}
-                    />
-                  </div>
-                  <div className="grid gap-1">
-                    <Label htmlFor="schedule-to" className="text-muted-foreground text-xs">
-                      有效结束日期
-                    </Label>
-                    <Input
-                      id="schedule-to"
-                      type="date"
-                      className="h-8"
-                      disabled={saving}
-                      value={draft.toDate}
-                      onChange={(e) => patch({ toDate: e.target.value })}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="grid gap-1">
-                    <Label htmlFor="schedule-start-time" className="text-muted-foreground text-xs">
-                      每日开始时间
-                    </Label>
-                    <Input
-                      id="schedule-start-time"
-                      type="time"
-                      className="h-8"
-                      disabled={saving}
-                      value={draft.startTime}
-                      onChange={(e) => patch({ startTime: e.target.value })}
-                    />
-                  </div>
-                  <div className="grid gap-1">
-                    <Label htmlFor="schedule-end-time" className="text-muted-foreground text-xs">
-                      每日结束时间
-                    </Label>
-                    <Input
-                      id="schedule-end-time"
-                      type="time"
-                      className="h-8"
-                      disabled={saving}
-                      value={draft.endTime}
-                      onChange={(e) => patch({ endTime: e.target.value })}
-                    />
-                  </div>
-                </div>
-                <p className="text-muted-foreground text-xs">
-                  日期留空表示长期有效；结束时间早于开始时间表示跨午夜（如 22:00 — 次日 02:00）。
-                </p>
+            {/* 保存前确认：一句话把区间/有效期说清。 */}
+            <div className="flex items-start gap-2 rounded-lg border border-dashed bg-background px-3 py-2">
+              <CalendarClockIcon className="mt-0.5 size-3.5 shrink-0 text-violet-500" />
+              <div className="min-w-0">
+                <div className="text-muted-foreground text-[11px]">计划预览</div>
+                <div className="mt-0.5 text-xs tabular-nums">{draftSummary(draft)}</div>
               </div>
-            ) : (
-              <div className="flex flex-col gap-3 rounded-md border p-3">
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="grid gap-1">
-                    <Label htmlFor="schedule-start-at" className="text-muted-foreground text-xs">
-                      开始日期时间
-                    </Label>
-                    <Input
-                      id="schedule-start-at"
-                      type="datetime-local"
-                      className="h-8"
-                      disabled={saving}
-                      value={draft.startAt}
-                      onChange={(e) => patch({ startAt: e.target.value })}
-                    />
-                  </div>
-                  <div className="grid gap-1">
-                    <Label htmlFor="schedule-end-at" className="text-muted-foreground text-xs">
-                      结束日期时间
-                    </Label>
-                    <Input
-                      id="schedule-end-at"
-                      type="datetime-local"
-                      className="h-8"
-                      disabled={saving}
-                      value={draft.endAt}
-                      onChange={(e) => patch({ endAt: e.target.value })}
-                    />
-                  </div>
-                </div>
-                <p className="text-muted-foreground text-xs">
-                  {draft.mode === "once"
-                    ? "单次执行窗口，可跨日期；结束时间必须晚于开始时间。"
-                    : "连续时间窗口（如周一 08:00 → 周三 14:00），不是每天重复；当前支持单个区间。"}
-                </p>
-              </div>
-            )}
+            </div>
 
             <div
               className="flex items-start gap-1.5 text-muted-foreground text-xs"

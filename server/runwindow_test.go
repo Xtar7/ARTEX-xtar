@@ -185,3 +185,59 @@ func TestRunWindowScheduleModeRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// 保存执行计划时只有「时段内 + 任务确实在跑」才算开新一轮执行（才会重开失败意图）。
+// 暂停/排队/终态/引擎暂停/时段外都必须放过，避免把不该跑的任务拉起来。
+func TestScheduledCycleStartable(t *testing.T) {
+	now := atLocal(t, "2026-12-07 10:00") // 周一 10:00
+	open := mustRunWindow(t, `{"mode":"daily","days":[1,2,3,4,5],"start":"09:00","end":"18:00"}`)
+	closed := mustRunWindow(t, `{"mode":"daily","days":[1,2,3,4,5],"start":"20:00","end":"22:00"}`)
+
+	cases := []struct {
+		name         string
+		lifecycle    taskLifecycleState
+		enginePaused bool
+		want         bool
+	}{
+		{"running in window", taskLifecycleState{Status: "running", RunWindow: open}, false, true},
+		{"created in window", taskLifecycleState{Status: "created", RunWindow: open}, false, true},
+		{"window closed", taskLifecycleState{Status: "running", RunWindow: closed}, false, false},
+		{"no window", taskLifecycleState{Status: "running"}, false, false},
+		{"paused", taskLifecycleState{Status: "paused", Paused: true, RunWindow: open}, false, false},
+		{"queued", taskLifecycleState{Status: "running", Queued: true, RunWindow: open}, false, false},
+		{"done", taskLifecycleState{Status: "done", RunWindow: open}, false, false},
+		{"failed", taskLifecycleState{Status: "failed", RunWindow: open}, false, false},
+		{"engine paused", taskLifecycleState{Status: "running", RunWindow: open}, true, false},
+	}
+	for _, tc := range cases {
+		if got := scheduledCycleStartable(tc.lifecycle, now, tc.enginePaused); got != tc.want {
+			t.Errorf("%s: scheduledCycleStartable=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// 建任务时用它决定「立刻开跑」还是「等到点」：没配时段恒可跑，时段内可跑，时段外不可跑。
+func TestWindowAllowsRunNow(t *testing.T) {
+	if !windowAllowsRunNow(&Task{}) {
+		t.Error("没配时段应恒为可运行")
+	}
+	now := time.Now()
+	active := &RunWindow{Mode: runWindowModeRange,
+		StartAt: now.Add(-time.Hour).Format(time.RFC3339),
+		EndAt:   now.Add(time.Hour).Format(time.RFC3339)}
+	if err := active.normalize(); err != nil {
+		t.Fatalf("构造时段内窗口失败: %v", err)
+	}
+	closed := &RunWindow{Mode: runWindowModeRange,
+		StartAt: now.Add(-2 * time.Hour).Format(time.RFC3339),
+		EndAt:   now.Add(-time.Hour).Format(time.RFC3339)}
+	if err := closed.normalize(); err != nil {
+		t.Fatalf("构造时段外窗口失败: %v", err)
+	}
+	if !windowAllowsRunNow(&Task{RunWindow: active}) {
+		t.Error("时段内应允许立刻运行")
+	}
+	if windowAllowsRunNow(&Task{RunWindow: closed}) {
+		t.Error("时段外不应允许运行")
+	}
+}

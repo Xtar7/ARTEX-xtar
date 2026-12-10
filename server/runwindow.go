@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Xtar7/ARTEX-xtar/agent"
+	"github.com/Xtar7/ARTEX-xtar/db"
 )
 
 // 运行时段（Run Window）：让任务只在指定时段内跑。
@@ -77,6 +78,11 @@ func (s *Server) enforceTaskRunWindow(t *Task) {
 		if !lifecycle.Paused || !lifecycle.WindowPaused {
 			return
 		}
+		// 一个运行时段开始 = 这一轮执行计划的新一轮运行。先把本任务上次没跑成的意图
+		// 放回 frontier，再恢复引擎：否则 worker 恢复后无可领取的意图，界面上引擎
+		// 明明在「探索中」，却一条进行中意图都没有，被拦/出错意图也永远不会自己重跑。
+		// 只处理当前任务（t.Store 按 exploration_id 限定），不做全局扫描。
+		s.retryFailedIntents(t, "运行时段开始")
 		if _, err := s.applyTaskControlWithCause(t, "resume", agent.AbortPausedByUser); err != nil {
 			log.Printf("[run-window] 任务 #%s 到点恢复失败: %v", t.ID, err)
 		}
@@ -94,6 +100,68 @@ func (s *Server) enforceTaskRunWindow(t *Task) {
 	if err := s.m.SetTaskWindowPaused(t.ID, true); err != nil {
 		log.Printf("[run-window] 任务 #%s 标记时段暂停失败: %v", t.ID, err)
 	}
+}
+
+// windowAllowsRunNow 报告任务当前是否被自己的运行时段挡在外面（没配时段 = 不挡）。
+// 建任务时用它决定「立刻开跑」还是「等到点再跑」。
+func windowAllowsRunNow(t *Task) bool {
+	if t == nil {
+		return true
+	}
+	lifecycle := t.lifecycleSnapshot()
+	return lifecycle.RunWindow == nil || lifecycle.RunWindow.ActiveAt(time.Now())
+}
+
+// retryFailedIntents 把本任务上一轮没跑成的意图（blocked 执行出错 / exhausted 预算耗尽）
+// 置回 open，让 worker 在恢复后立刻有活可干。返回重开的条数。
+// 作用域严格限定在传入的这一个任务上（SQL 带 exploration_id），绝不做全局遍历。
+// 只在「新一轮运行开始」这类边界调用，不要放进每个 tick，否则会把一直失败的意图
+// 反复重开成 LLM 重试风暴。
+func (s *Server) retryFailedIntents(t *Task, trigger string) int64 {
+	if t == nil || t.Store == nil {
+		return 0
+	}
+	n, err := t.Store.ReopenFailedIntents()
+	if err != nil {
+		log.Printf("[run-window] 任务 #%s 重开未完成意图失败: %v", t.ID, err)
+		return 0
+	}
+	if n <= 0 {
+		return 0
+	}
+	log.Printf("[run-window] 任务 #%s %s：重开 %d 条 blocked/exhausted 意图重跑", t.ID, trigger, n)
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: fmt.Sprintf("%s：重开 %d 条未完成意图重跑", trigger, n)})
+	return n
+}
+
+// scheduledCycleStartable 判断「此刻保存执行计划」是否等同开了一轮新的执行：
+// 时段内、任务在跑（非终态/非暂停/非排队）、引擎未暂停。纯函数，便于测试。
+func scheduledCycleStartable(lifecycle taskLifecycleState, now time.Time, enginePaused bool) bool {
+	if lifecycle.RunWindow == nil || lifecycle.Queued || lifecycle.Paused ||
+		enginePaused || isTerminalStatus(lifecycle.Status) {
+		return false
+	}
+	return lifecycle.RunWindow.ActiveAt(now)
+}
+
+// startScheduledRunCycle 处理「执行计划被保存/开启」这一刻：
+//   - 时段内且任务正在跑 → 重开本任务未完成意图并唤醒一轮规划（用户开启定时任务
+//     就是让这个任务继续干活，失败意图理应再给一次机会）；
+//   - 其余情况（时段外、已暂停、终态、排队）交给 enforceTaskRunWindow 做暂停/恢复校正。
+//
+// 与时段自动恢复一样，只作用于当前任务。
+func (s *Server) startScheduledRunCycle(t *Task) {
+	if t == nil {
+		return
+	}
+	if scheduledCycleStartable(t.lifecycleSnapshot(), time.Now(), s.engine.IsPaused(t.ID)) &&
+		!s.engine.IsDeleting(t.ID) {
+		if s.retryFailedIntents(t, "执行计划开启") > 0 {
+			t.Notify() // 唤醒一轮规划，与重开的意图一起推进
+		}
+	}
+	s.enforceTaskRunWindow(t)
 }
 
 // encodeRunWindow 校验并序列化前端传来的运行时段。nil = 不限时段（返回 nil）。
@@ -141,8 +209,9 @@ func (s *Server) updateTaskRunWindow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	// 改完立刻按新时段校正一次，不用等下一个调度 tick。
-	go s.enforceTaskRunWindow(updated)
+	// 改完立刻按新时段校正一次，不用等下一个调度 tick；时段内且任务在跑时，
+	// 这次保存同时算作新一轮执行的开始（重开本任务未完成意图）。
+	go s.startScheduledRunCycle(updated)
 	writeJSON(w, 200, taskDTO(updated, s.resolvedTaskStatus(updated)))
 }
 
