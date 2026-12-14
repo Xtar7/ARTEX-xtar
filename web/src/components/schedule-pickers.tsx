@@ -247,6 +247,7 @@ export function DatePicker({
         <Calendar
           mode="single"
           locale={zhCN}
+          weekStartsOn={0}
           captionLayout="dropdown"
           startMonth={new Date(today.getFullYear() - 1, 0)}
           endMonth={new Date(today.getFullYear() + 5, 11)}
@@ -383,6 +384,7 @@ export function DateTimePicker({
           <Calendar
             mode="single"
             locale={zhCN}
+            weekStartsOn={0}
             captionLayout="dropdown"
             startMonth={new Date(today.getFullYear() - 1, 0)}
             endMonth={new Date(today.getFullYear() + 5, 11)}
