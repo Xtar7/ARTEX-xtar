@@ -114,6 +114,22 @@ function TimeColumns({
     center(minuteBox.current, activeMinute.current);
   }, []);
 
+  // Radix Dialog 的 RemoveScroll 会在 document 上拦截 wheel；Popover 是 portal 到 body 的，
+  // 被判定成"外部滚动"，于是时/分列只能拖滚动条、滚轮无效。这里在滚动容器上原生
+  // stopPropagation，让事件到不了 document 的拦截器，滚轮就能正常滚动这两列。
+  React.useEffect(() => {
+    const boxes = [hourBox.current, minuteBox.current].filter((el): el is HTMLDivElement => !!el);
+    const stop = (event: WheelEvent) => event.stopPropagation();
+    boxes.forEach((box) => {
+      box.addEventListener("wheel", stop, { passive: true });
+    });
+    return () => {
+      boxes.forEach((box) => {
+        box.removeEventListener("wheel", stop);
+      });
+    };
+  }, []);
+
   const cell = (selected: boolean) =>
     cn(
       "flex h-7 w-full items-center justify-center rounded-md text-sm tabular-nums transition-colors",

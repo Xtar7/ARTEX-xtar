@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
-import { ArrowLeftIcon, ArrowUpRightIcon, ShieldAlertIcon } from "lucide-react";
+import { ArrowLeftIcon, ArrowUpRightIcon, DownloadIcon, ShieldAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { ClampText } from "@/components/clamp-text";
@@ -23,6 +23,7 @@ import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
+import { downloadMarkdown } from "@/lib/download";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus, Severity } from "@/lib/types";
 
@@ -129,6 +130,12 @@ function FindingDetailInner() {
 
   const title = finding.name || finding.vulnclass || "未分类";
 
+  const downloadReport = () => {
+    if (!finding.report) return;
+    const name = downloadMarkdown(title, finding.report);
+    toast.success(`已下载 ${name}`);
+  };
+
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
       {/* Sticky header */}
@@ -206,7 +213,14 @@ function FindingDetailInner() {
               <Card>
                 <CardHeader className="flex-row items-center justify-between">
                   <CardTitle className="text-sm">详细报告</CardTitle>
-                  {finding.report && <CopyButton text={finding.report} successMessage="已复制详细报告" />}
+                  {finding.report && (
+                    <div className="flex items-center gap-1.5">
+                      <CopyButton text={finding.report} successMessage="已复制详细报告" />
+                      <Button size="sm" variant="outline" onClick={downloadReport}>
+                        <DownloadIcon /> 下载 .md
+                      </Button>
+                    </div>
+                  )}
                 </CardHeader>
                 <CardContent>
                   {finding.report_stale ? (
