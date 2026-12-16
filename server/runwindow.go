@@ -430,7 +430,7 @@ func formatClock(minutes int) string {
 }
 
 func parseDate(value string) (time.Time, error) {
-	d, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(value), time.Local)
+	d, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(value), AppLocation())
 	if err != nil {
 		return time.Time{}, fmt.Errorf("应为 YYYY-MM-DD")
 	}
@@ -442,15 +442,15 @@ func parseDateTime(value string) (time.Time, error) {
 	if v == "" {
 		return time.Time{}, fmt.Errorf("不能为空")
 	}
-	// 允许前端传本地时间但不带时区（2026-12-07T16:00），按服务器本地时区补齐。
-	if t, err := time.ParseInLocation("2006-01-02T15:04", v, time.Local); err == nil {
+	// 允许前端传本地时间但不带时区（2026-12-07T16:00），按服务端时区 AppLocation 补齐。
+	if t, err := time.ParseInLocation("2006-01-02T15:04", v, AppLocation()); err == nil {
 		return t, nil
 	}
 	t, err := time.Parse(time.RFC3339, v)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("应为 RFC3339，如 2026-12-07T16:00:00+08:00")
 	}
-	return t.In(time.Local), nil
+	return t.In(AppLocation()), nil
 }
 
 // ActiveAt 报告 now 是否落在窗口内。
@@ -458,6 +458,8 @@ func (w *RunWindow) ActiveAt(now time.Time) bool {
 	if w == nil {
 		return true
 	}
+	// 钟点与星期都按服务端时区判断：调用方传 UTC 的 time.Now() 也不会差 8 小时。
+	now = now.In(AppLocation())
 	if w.Mode == runWindowModeRange {
 		return !now.Before(w.startAt) && now.Before(w.endAt)
 	}
@@ -502,6 +504,8 @@ func (w *RunWindow) NextOpen(now time.Time) (time.Time, bool) {
 	if w == nil {
 		return time.Time{}, false
 	}
+	// candidate 用 now.Location() 构造，先归到服务端时区，返回值才不会偏。
+	now = now.In(AppLocation())
 	if w.Mode == runWindowModeRange {
 		if now.Before(w.startAt) {
 			return w.startAt, true

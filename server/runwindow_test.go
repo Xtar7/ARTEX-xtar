@@ -20,7 +20,8 @@ func mustRunWindow(t *testing.T, raw string) *RunWindow {
 
 func atLocal(t *testing.T, value string) time.Time {
 	t.Helper()
-	parsed, err := time.ParseInLocation("2006-01-02 15:04", value, time.Local)
+	// 与被测逻辑同源（AppLocation），否则在非 +08:00 的机器上跑测试会平白差几个小时。
+	parsed, err := time.ParseInLocation("2006-01-02 15:04", value, AppLocation())
 	if err != nil {
 		t.Fatalf("解析时间 %s 失败: %v", value, err)
 	}

@@ -465,7 +465,11 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 		if err := LockFindingEvidenceTx(tx, id, version); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
+		// 未传 version 时对齐「写入当刻的 evidence_version」，不再写 -1。
+		// -1 与「证据变更后报告过期」同义，用它表示「没声明基线」会让漏洞详情
+		// 永久挂「报告待更新」，而 UI 没有入口能清掉。这里已持有 findings 行锁，
+		// 写报告期间不会有并发 bump；提交后任何证据变更都会正常把报告标为过期。
+		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,evidence_version) WHERE id=$1`, id, report, version)
 		if err != nil {
 			return err
 		}

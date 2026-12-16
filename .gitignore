@@ -34,6 +34,7 @@ Thumbs.db
 # claude code local state
 .claude/
 .workbuddy-ai/
+公众号推文/
 
 # 内嵌前端的单二进制产物
 /artex
