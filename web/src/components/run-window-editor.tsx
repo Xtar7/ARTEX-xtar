@@ -1,8 +1,10 @@
 "use client";
 
 import { DatePicker, DateTimePicker, TimePicker } from "@/components/schedule-pickers";
+import { TimezoneInput } from "@/components/timezone-input";
 import { Label } from "@/components/ui/label";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { formatDateTimeInZone, localTimeZone, wallInputFromStored } from "@/lib/timezone";
 import type { TaskRunWindow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -13,31 +15,17 @@ function pad2(n: number) {
   return String(n).padStart(2, "0");
 }
 
-// datetime-local 需要 "YYYY-MM-DDTHH:mm"，且是本地时间。
+// datetime-local 需要 "YYYY-MM-DDTHH:mm"。这里只生成墙钟串，
+// 由 time_zone 字段决定它属于哪个时区，不再借浏览器 offset 转 RFC3339。
 export function toLocalInput(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
-// 把 datetime-local 的本地时间串转成带时区的 RFC3339，后端按本地时区解析。
-export function localInputToRFC3339(value: string): string {
-  if (!value) return "";
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return "";
-  return parsed.toISOString();
-}
-
-// RFC3339 → datetime-local（用于回填编辑框）。
-export function rfc3339ToLocalInput(value?: string): string {
-  if (!value) return "";
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return "";
-  return toLocalInput(parsed);
-}
-
 // 切换模式时给一份合理默认值，避免用户面对一堆空输入框。
 export function defaultRunWindow(mode: "daily" | "range"): TaskRunWindow {
+  const timeZone = localTimeZone() || "Asia/Shanghai";
   if (mode === "daily") {
-    return { mode: "daily", days: [...WORKDAYS], start: "09:00", end: "18:00" };
+    return { mode: "daily", days: [...WORKDAYS], start: "09:00", end: "18:00", time_zone: timeZone };
   }
   const start = new Date();
   start.setMinutes(0, 0, 0);
@@ -45,27 +33,29 @@ export function defaultRunWindow(mode: "daily" | "range"): TaskRunWindow {
   const end = new Date(start.getTime() + 4 * 3600 * 1000);
   return {
     mode: "range",
-    start_at: localInputToRFC3339(toLocalInput(start)),
-    end_at: localInputToRFC3339(toLocalInput(end)),
+    start_at: toLocalInput(start),
+    end_at: toLocalInput(end),
+    time_zone: timeZone,
   };
 }
 
 // 一句话描述时段，列表/卡片里用。
 export function describeRunWindow(w: TaskRunWindow | null | undefined): string {
   if (!w) return "不限时段";
+  const zone = w.time_zone || "服务端时区";
   if (w.mode === "range") {
-    const start = w.start_at ? new Date(w.start_at) : null;
-    const end = w.end_at ? new Date(w.end_at) : null;
-    if (!start || !end) return "指定时间段";
-    return `${start.toLocaleString("zh-CN", { hour12: false })} → ${end.toLocaleString("zh-CN", { hour12: false })}`;
+    const start = formatDateTimeInZone(w.start_at, w.time_zone);
+    const end = formatDateTimeInZone(w.end_at, w.time_zone);
+    if (start === "—" || end === "—") return "指定时间段";
+    return `${start} → ${end}（${zone}）`;
   }
   const days = w.days ?? [];
   let dayText = days.map((d) => `周${WEEKDAY_LABELS[d] ?? d}`).join("、");
   if (days.length === 7) dayText = "每天";
   else if (days.length === 5 && WORKDAYS.every((d) => days.includes(d))) dayText = "工作日";
-  let text = `${dayText} ${w.start ?? ""}–${w.end ?? ""}`;
+  let text = `${dayText} ${w.start ?? ""}–${w.end ?? ""}（${zone}）`;
   if (w.from_date || w.to_date) {
-    text += `（${w.from_date || "不限"} ~ ${w.to_date || "不限"}）`;
+    text += ` ${w.from_date || "不限"} ~ ${w.to_date || "不限"}`;
   }
   return text;
 }
@@ -90,7 +80,9 @@ export function RunWindowEditor({
       onChange(null);
       return;
     }
-    onChange(defaultRunWindow(next as "daily" | "range"));
+    const fresh = defaultRunWindow(next as "daily" | "range");
+    if (value?.time_zone) fresh.time_zone = value.time_zone;
+    onChange(fresh);
   };
 
   const patch = (part: Partial<TaskRunWindow>) => {
@@ -119,6 +111,15 @@ export function RunWindowEditor({
         <NativeSelectOption value="daily">每天固定时段</NativeSelectOption>
         <NativeSelectOption value="range">指定时间段（可跨日期）</NativeSelectOption>
       </NativeSelect>
+
+      {mode !== "off" && value && (
+        <TimezoneInput
+          id={`${idPrefix}-timezone`}
+          value={value.time_zone ?? ""}
+          disabled={disabled}
+          onChange={(next) => patch({ time_zone: next })}
+        />
+      )}
 
       {value?.mode === "daily" && (
         <div className="flex flex-col gap-3 rounded-md border p-3">
@@ -229,8 +230,8 @@ export function RunWindowEditor({
               <DateTimePicker
                 id={`${idPrefix}-start-at`}
                 disabled={disabled}
-                value={rfc3339ToLocalInput(value.start_at)}
-                onChange={(next) => patch({ start_at: localInputToRFC3339(next) })}
+                value={wallInputFromStored(value.start_at)}
+                onChange={(next) => patch({ start_at: next })}
               />
             </div>
             <div className="grid w-60 gap-1">
@@ -240,13 +241,13 @@ export function RunWindowEditor({
               <DateTimePicker
                 id={`${idPrefix}-end-at`}
                 disabled={disabled}
-                value={rfc3339ToLocalInput(value.end_at)}
-                onChange={(next) => patch({ end_at: localInputToRFC3339(next) })}
+                value={wallInputFromStored(value.end_at)}
+                onChange={(next) => patch({ end_at: next })}
               />
             </div>
           </div>
           <p className="text-muted-foreground text-xs">
-            可以跨日期，例如「周一 08:00 → 周三 14:00」。到点自动暂停，无需手动干预。
+            这里填的是上方所选时区的墙钟时间，可跨日期，例如「周一 08:00 → 周三 14:00」。到点自动暂停，无需手动干预。
           </p>
         </div>
       )}

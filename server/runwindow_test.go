@@ -242,3 +242,86 @@ func TestWindowAllowsRunNow(t *testing.T) {
 		t.Error("时段外不应允许运行")
 	}
 }
+
+func atZone(t *testing.T, value, zone string) time.Time {
+	t.Helper()
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		t.Fatalf("加载时区 %s 失败: %v", zone, err)
+	}
+	parsed, err := time.ParseInLocation("2006-01-02 15:04", value, loc)
+	if err != nil {
+		t.Fatalf("解析时间 %s (%s) 失败: %v", value, zone, err)
+	}
+	return parsed
+}
+
+// 每个任务可单独指定时区；同一墙钟串在不同时区对应的绝对时刻不同。
+func TestRunWindowPerTaskTimeZone(t *testing.T) {
+	const allDays = `[0,1,2,3,4,5,6]`
+	shanghai := mustRunWindow(t, `{"mode":"daily","days":`+allDays+`,"start":"09:00","end":"18:00","time_zone":"Asia/Shanghai"}`)
+	if shanghai.TimeZone != "Asia/Shanghai" {
+		t.Fatalf("time_zone 未保留: %q", shanghai.TimeZone)
+	}
+	raw, err := json.Marshal(shanghai)
+	if err != nil {
+		t.Fatalf("序列化带时区的窗口失败: %v", err)
+	}
+	again := mustRunWindow(t, string(raw))
+	if again.TimeZone != "Asia/Shanghai" {
+		t.Errorf("往返后 time_zone = %q, want Asia/Shanghai", again.TimeZone)
+	}
+	if !shanghai.ActiveAt(atZone(t, "2026-12-07 09:00", "Asia/Shanghai")) {
+		t.Error("上海时区 09:00 应在窗口内")
+	}
+	if shanghai.ActiveAt(atZone(t, "2026-12-07 08:59", "Asia/Shanghai")) {
+		t.Error("上海时区 08:59 不应在窗口内")
+	}
+	if !shanghai.ActiveAt(time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)) {
+		t.Error("上海 09:00 对应 UTC 01:00，应在窗口内")
+	}
+	if shanghai.ActiveAt(time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)) {
+		t.Error("上海 20:00 对应 UTC 12:00，不应在窗口内")
+	}
+
+	utc := mustRunWindow(t, `{"mode":"daily","days":`+allDays+`,"start":"09:00","end":"18:00","time_zone":"UTC"}`)
+	if !utc.ActiveAt(time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)) {
+		t.Error("UTC 窗口 09:00 应在窗口内")
+	}
+	if utc.ActiveAt(time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)) {
+		t.Error("UTC 窗口不应在上海 09:00 时激活")
+	}
+}
+
+func TestRunWindowRangeTimeZone(t *testing.T) {
+	w := mustRunWindow(t, `{"mode":"range","start_at":"2026-12-20T09:00","end_at":"2026-12-20T12:00","time_zone":"America/New_York"}`)
+	// 2026-12-20 纽约仍为 EST（UTC-5）。
+	startUTC := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+	if !w.startAt.Equal(startUTC) {
+		t.Errorf("startAt = %v, want %v", w.startAt, startUTC)
+	}
+	if !w.ActiveAt(startUTC.Add(30 * time.Minute)) {
+		t.Error("纽约 10:30 应在窗口内")
+	}
+	if w.ActiveAt(startUTC.Add(-time.Minute)) {
+		t.Error("纽约 08:59 不应在窗口内")
+	}
+}
+
+func TestRunWindowInvalidTimeZone(t *testing.T) {
+	raw := `{"mode":"daily","days":[1],"start":"09:00","end":"18:00","time_zone":"Mars/Olympus"}`
+	if _, err := ParseRunWindow(json.RawMessage(raw)); err == nil {
+		t.Error("无效 IANA 时区应报错")
+	}
+}
+
+// 老任务没有 time_zone 时继续沿用全局 AppLocation，避免升级后时段整体平移。
+func TestRunWindowLegacyUsesAppLocation(t *testing.T) {
+	w := mustRunWindow(t, `{"mode":"daily","days":[1],"start":"09:00","end":"18:00"}`)
+	if w.TimeZone != "" {
+		t.Errorf("老窗口 time_zone 应为空，实际 %q", w.TimeZone)
+	}
+	if w.windowLocation() != AppLocation() {
+		t.Error("老窗口应按全局 AppLocation 解释")
+	}
+}

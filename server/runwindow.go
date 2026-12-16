@@ -21,8 +21,10 @@ import (
 //   - range：一段绝对时间，可跨日期。
 //     例：「周一 08:00 → 周三 14:00」。
 //
-// 所有时间按服务器本地时区解释，与任务超时、活动时间一致，不做时区换算。
-// 窗口外由调度器自动暂停任务，窗口开始时自动恢复；用户手动暂停的任务不会被自动拉起。
+// 时间按「本任务时区」解释：显式 time_zone 优先；老任务没有该字段时沿用
+// 服务端全局 AppLocation（由 ARTEX_TZ/TZ 决定），与容器日志、报告时间保持一致。
+// 全局时区不会被这里修改。窗口外由调度器自动暂停任务，窗口开始时自动恢复；
+// 用户手动暂停的任务不会被自动拉起。
 type RunWindow struct {
 	Mode         string `json:"mode"`                    // daily | range
 	ScheduleMode string `json:"schedule_mode,omitempty"` // UI 模式提示: once | weekly | interval；不参与调度判定
@@ -31,8 +33,9 @@ type RunWindow struct {
 	End          string `json:"end,omitempty"`       // daily: HH:MM，小于 Start 表示跨午夜
 	FromDate     string `json:"from_date,omitempty"` // daily: 生效起始日 YYYY-MM-DD（含），空=不限
 	ToDate       string `json:"to_date,omitempty"`   // daily: 生效截止日 YYYY-MM-DD（含），空=不限
-	StartAt      string `json:"start_at,omitempty"`  // range: RFC3339
-	EndAt        string `json:"end_at,omitempty"`    // range: RFC3339
+	StartAt      string `json:"start_at,omitempty"`  // range: 墙钟 YYYY-MM-DDTHH:mm 或 RFC3339
+	EndAt        string `json:"end_at,omitempty"`    // range: 墙钟 YYYY-MM-DDTHH:mm 或 RFC3339
+	TimeZone     string `json:"time_zone,omitempty"` // IANA 时区；空=沿用 AppLocation
 
 	// 解析后的派生值，仅进程内使用（json 序列化时被忽略）。
 	startMin int
@@ -41,6 +44,32 @@ type RunWindow struct {
 	endAt    time.Time
 	fromDate *time.Time
 	toDate   *time.Time
+	loc      *time.Location
+}
+
+// windowLocation 返回解释本任务墙钟时间所用的时区。
+// 未配置 time_zone 的历史窗口沿用全局 AppLocation（ARTEX_TZ → TZ → Asia/Shanghai）。
+func (w *RunWindow) windowLocation() *time.Location {
+	if w != nil && w.loc != nil {
+		return w.loc
+	}
+	return AppLocation()
+}
+
+// normalizeTimeZone 校验并规范化任务的 time_zone。
+// 空值不是错误：它表示"跟随全局时区"，用于兼容已存在的执行计划。
+func (w *RunWindow) normalizeTimeZone() error {
+	name := strings.TrimSpace(w.TimeZone)
+	if name == "" || strings.EqualFold(name, "Local") {
+		w.TimeZone, w.loc = "", AppLocation()
+		return nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return fmt.Errorf("时区无效：%s（请使用 Asia/Shanghai 这类 IANA 时区）", name)
+	}
+	w.TimeZone, w.loc = name, loc
+	return nil
 }
 
 const (
@@ -316,6 +345,9 @@ func ParseRunWindow(raw json.RawMessage) (*RunWindow, error) {
 
 // normalize 校验字段并填充派生值。校验失败返回可直接展示给用户的中文错误。
 func (w *RunWindow) normalize() error {
+	if err := w.normalizeTimeZone(); err != nil {
+		return err
+	}
 	w.Mode = strings.ToLower(strings.TrimSpace(w.Mode))
 	switch w.Mode {
 	case runWindowModeDaily:
@@ -367,7 +399,7 @@ func (w *RunWindow) normalizeDaily() error {
 	w.End = formatClock(end)
 
 	if w.FromDate != "" {
-		d, err := parseDate(w.FromDate)
+		d, err := parseDate(w.FromDate, w.windowLocation())
 		if err != nil {
 			return fmt.Errorf("生效起始日无效：%v", err)
 		}
@@ -375,7 +407,7 @@ func (w *RunWindow) normalizeDaily() error {
 		w.FromDate = d.Format("2006-01-02")
 	}
 	if w.ToDate != "" {
-		d, err := parseDate(w.ToDate)
+		d, err := parseDate(w.ToDate, w.windowLocation())
 		if err != nil {
 			return fmt.Errorf("生效截止日无效：%v", err)
 		}
@@ -390,11 +422,12 @@ func (w *RunWindow) normalizeDaily() error {
 }
 
 func (w *RunWindow) normalizeRange() error {
-	start, err := parseDateTime(w.StartAt)
+	loc := w.windowLocation()
+	start, err := parseDateTime(w.StartAt, loc)
 	if err != nil {
 		return fmt.Errorf("开始时间无效：%v", err)
 	}
-	end, err := parseDateTime(w.EndAt)
+	end, err := parseDateTime(w.EndAt, loc)
 	if err != nil {
 		return fmt.Errorf("结束时间无效：%v", err)
 	}
@@ -429,28 +462,28 @@ func formatClock(minutes int) string {
 	return fmt.Sprintf("%02d:%02d", minutes/60, minutes%60)
 }
 
-func parseDate(value string) (time.Time, error) {
-	d, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(value), AppLocation())
+func parseDate(value string, loc *time.Location) (time.Time, error) {
+	d, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(value), loc)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("应为 YYYY-MM-DD")
 	}
 	return d, nil
 }
 
-func parseDateTime(value string) (time.Time, error) {
+func parseDateTime(value string, loc *time.Location) (time.Time, error) {
 	v := strings.TrimSpace(value)
 	if v == "" {
 		return time.Time{}, fmt.Errorf("不能为空")
 	}
-	// 允许前端传本地时间但不带时区（2026-12-07T16:00），按服务端时区 AppLocation 补齐。
-	if t, err := time.ParseInLocation("2006-01-02T15:04", v, AppLocation()); err == nil {
+	// 前端传墙钟字符串（2026-12-07T16:00）时按本任务时区解释；兼容旧数据的 RFC3339。
+	if t, err := time.ParseInLocation("2006-01-02T15:04", v, loc); err == nil {
 		return t, nil
 	}
 	t, err := time.Parse(time.RFC3339, v)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("应为 RFC3339，如 2026-12-07T16:00:00+08:00")
+		return time.Time{}, fmt.Errorf("应为 YYYY-MM-DDTHH:mm 或 RFC3339")
 	}
-	return t.In(AppLocation()), nil
+	return t.In(loc), nil
 }
 
 // ActiveAt 报告 now 是否落在窗口内。
@@ -458,8 +491,8 @@ func (w *RunWindow) ActiveAt(now time.Time) bool {
 	if w == nil {
 		return true
 	}
-	// 钟点与星期都按服务端时区判断：调用方传 UTC 的 time.Now() 也不会差 8 小时。
-	now = now.In(AppLocation())
+	// 钟点与星期都按本任务时区判断：调用方传 UTC 的 time.Now() 也不会差 8 小时。
+	now = now.In(w.windowLocation())
 	if w.Mode == runWindowModeRange {
 		return !now.Before(w.startAt) && now.Before(w.endAt)
 	}
@@ -504,8 +537,8 @@ func (w *RunWindow) NextOpen(now time.Time) (time.Time, bool) {
 	if w == nil {
 		return time.Time{}, false
 	}
-	// candidate 用 now.Location() 构造，先归到服务端时区，返回值才不会偏。
-	now = now.In(AppLocation())
+	// candidate 用 now.Location() 构造，先归到本任务时区，返回值才不会偏。
+	now = now.In(w.windowLocation())
 	if w.Mode == runWindowModeRange {
 		if now.Before(w.startAt) {
 			return w.startAt, true

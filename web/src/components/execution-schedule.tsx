@@ -6,6 +6,7 @@ import { CalendarClockIcon, ClockIcon, PauseIcon, PencilIcon, PlayIcon, Trash2Ic
 import { toast } from "sonner";
 
 import { DatePicker, DateTimePicker, TimePicker } from "@/components/schedule-pickers";
+import { TimezoneInput } from "@/components/timezone-input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -19,6 +20,7 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
+import { formatDateTimeInZone, isValidTimeZone, localTimeZone } from "@/lib/timezone";
 import type { Task, TaskRunWindow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -40,9 +42,10 @@ interface ScheduleDraft {
   toDate: string;
   startTime: string;
   endTime: string;
-  // 单次执行 / 自定义时间段（服务端本地时区的墙钟时间）
+  // 单次执行 / 自定义时间段（所选时区的墙钟时间）
   startAt: string;
   endAt: string;
+  timeZone: string;
 }
 
 const MODE_LABELS: Record<ScheduleMode, string> = {
@@ -70,8 +73,8 @@ function toWallInput(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
-// 后端会把 RFC3339 归一到服务端本地时区后再返回；取其中的墙钟部分展示，
-// 避免浏览器时区与服务端时区不一致时把时间"平移"掉。
+// 后端按每个任务的 time_zone 返回 RFC3339；取其中的墙钟部分回填输入框，
+// 时区单独由 time_zone 字段承担，避免浏览器时区把时间"平移"掉。
 function wallFromRFC3339(value?: string): string {
   if (!value) return "";
   const matched = value.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
@@ -83,11 +86,6 @@ function splitWall(value?: string): { date: string; time: string } {
   if (!wall) return { date: "—", time: "—" };
   const [date, time] = wall.split("T");
   return { date, time: time ?? "—" };
-}
-
-function displayWall(value?: string): string {
-  const { date, time } = splitWall(value);
-  return `${date} ${time}`;
 }
 
 function scheduleModeOf(w: TaskRunWindow): ScheduleMode {
@@ -114,6 +112,7 @@ function defaultDraft(mode: ScheduleMode): ScheduleDraft {
     endTime: "18:00",
     startAt: toWallInput(from),
     endAt: toWallInput(to),
+    timeZone: localTimeZone() || "Asia/Shanghai",
   };
 }
 
@@ -129,16 +128,19 @@ function draftFromWindow(w: TaskRunWindow | null | undefined): ScheduleDraft {
       toDate: w.to_date ?? "",
       startTime: (w.start ?? "").slice(0, 5),
       endTime: (w.end ?? "").slice(0, 5),
+      timeZone: w.time_zone || base.timeZone,
     };
   }
   return {
     ...base,
     startAt: wallFromRFC3339(w.start_at) || base.startAt,
     endAt: wallFromRFC3339(w.end_at) || base.endAt,
+    timeZone: w.time_zone || base.timeZone,
   };
 }
 
 function draftToWindow(d: ScheduleDraft): TaskRunWindow {
+  const timeZone = d.timeZone.trim() || undefined;
   if (d.mode === "weekly") {
     return {
       mode: "daily",
@@ -148,18 +150,22 @@ function draftToWindow(d: ScheduleDraft): TaskRunWindow {
       end: d.endTime,
       from_date: d.fromDate || undefined,
       to_date: d.toDate || undefined,
+      time_zone: timeZone,
     };
   }
-  // 不带时区的 "YYYY-MM-DDTHH:mm" 由后端按服务端本地时区解析，避免浏览器时区偏移。
+  // 墙钟时间 + time_zone 一起提交，由后端按该任务的时区解释。
   return {
     mode: "range",
     schedule_mode: d.mode,
     start_at: d.startAt,
     end_at: d.endAt,
+    time_zone: timeZone,
   };
 }
 
 function validateDraft(d: ScheduleDraft): string {
+  if (!d.timeZone.trim()) return "请选择或填写时区";
+  if (!isValidTimeZone(d.timeZone)) return "时区无效，请使用 Asia/Shanghai 这类 IANA 时区";
   if (d.mode === "weekly") {
     if (d.days.length === 0) return "请至少选择一个重复日期";
     if (!d.startTime || !d.endTime) return "请填写每日开始与结束时间";
@@ -231,7 +237,7 @@ function draftSummary(d: ScheduleDraft): string {
     if (!days) return "尚未选择重复日期";
     if (!d.startTime || !d.endTime) return `${days} · 尚未填写时间`;
     const cross = d.startTime > d.endTime ? "（次日）" : "";
-    return `${days} ${d.startTime} — ${d.endTime}${cross} · ${span}`;
+    return `${days} ${d.startTime} — ${d.endTime}${cross} · ${span} · ${d.timeZone || "服务端时区"}`;
   }
   if (!d.startAt || !d.endAt) return "尚未填写开始与结束时间";
   const start = d.startAt.replace("T", " ");
@@ -243,12 +249,12 @@ function draftSummary(d: ScheduleDraft): string {
     const hours = Math.round(((to - from) / 3600_000) * 10) / 10;
     extra = hours >= 48 ? ` · 共 ${Math.round((hours / 24) * 10) / 10} 天` : ` · 共 ${hours} 小时`;
   }
-  return `${start} → ${end}${extra}`;
+  return `${start} → ${end}${extra} · ${d.timeZone || "服务端时区"}`;
 }
 
 function nextExecutionText(task: Task | null): string {
   if (!task) return "—";
-  if (task.window_next_at) return displayWall(task.window_next_at);
+  if (task.window_next_at) return formatDateTimeInZone(task.window_next_at, task.run_window?.time_zone);
   return task.window_active ? "当前处于时段内" : "—";
 }
 
@@ -473,7 +479,7 @@ export function ExecutionScheduleCard({
                 <InfoRow label="时区" className="sm:col-span-2">
                   <span className="text-muted-foreground text-xs">
                     <ClockIcon className="mr-1 inline size-3" />
-                    跟随服务端本地时区（默认 Asia/Shanghai, UTC+08:00）
+                    {window.time_zone || "服务端时区（未单独指定）"}
                   </span>
                 </InfoRow>
                 {task.window_paused && (
@@ -639,6 +645,13 @@ export function ExecutionScheduleCard({
               )}
             </div>
 
+            <TimezoneInput
+              id="schedule-timezone"
+              value={draft.timeZone}
+              disabled={saving}
+              onChange={(next) => patch({ timeZone: next })}
+            />
+
             {/* 保存前确认：一句话把区间/有效期说清。 */}
             <div className="flex items-start gap-2 rounded-lg border border-dashed bg-background px-3 py-2">
               <CalendarClockIcon className="mt-0.5 size-3.5 shrink-0 text-violet-500" />
@@ -646,14 +659,6 @@ export function ExecutionScheduleCard({
                 <div className="text-muted-foreground text-[11px]">计划预览</div>
                 <div className="mt-0.5 text-xs tabular-nums">{draftSummary(draft)}</div>
               </div>
-            </div>
-
-            <div
-              className="flex items-start gap-1.5 text-muted-foreground text-xs"
-              title="后端按服务端本地时区解释时间；当前版本暂不支持按任务单独指定时区。"
-            >
-              <ClockIcon className="mt-0.5 size-3.5 shrink-0" />
-              <span>时区：跟随服务端本地时区（默认 Asia/Shanghai, UTC+08:00）。时间按服务端时区解释与保存。</span>
             </div>
 
             {error && (

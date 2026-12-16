@@ -56,8 +56,9 @@ export interface TaskRunWindow {
   end?: string; // daily: "HH:MM";小于 start 表示跨午夜
   from_date?: string; // daily: 生效起始日 YYYY-MM-DD(含)
   to_date?: string; // daily: 生效截止日 YYYY-MM-DD(含)
-  start_at?: string; // range: RFC3339
-  end_at?: string; // range: RFC3339
+  start_at?: string; // range: 墙钟 YYYY-MM-DDTHH:mm；兼容旧 RFC3339
+  end_at?: string; // range: 墙钟 YYYY-MM-DDTHH:mm；兼容旧 RFC3339
+  time_zone?: string; // IANA 时区；空=沿用服务端全局时区
 }
 
 export interface TaskCategory {
