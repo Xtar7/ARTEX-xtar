@@ -1073,16 +1073,6 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		familyKey = db.ParseFamilyKeyFromSummary(it.Summary)
 	}
 	overrideReason := strings.TrimSpace(it.OverrideReason)
-	if familyKey != "" {
-		quota := t.ts.FamilyQuotaConfig()
-		allowed, existingID, _, err := t.ts.CheckFamilyQuota(familyKey, quota.MaxOpenPerFamily)
-		if err != nil {
-			return 0, fmt.Errorf("family_quota 检查失败：%w", err)
-		}
-		if !allowed && overrideReason == "" {
-			return 0, fmt.Errorf("%s", db.FormatFamilyQuotaRejection(existingID, familyKey))
-		}
-	}
 	anchors := pidList(it.AssetIDs)
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
@@ -1110,15 +1100,43 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		payload["override_reason"] = overrideReason
 		payload["approver"] = "planner"
 	}
-	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
+	// 配额检查与意图创建放进同一族级锁：并发 add_intent 不会同时通过「同族 open 数 < 上限」。
+	createIntent := func() (int64, error) {
+		if familyKey != "" {
+			quota := t.ts.FamilyQuotaConfig()
+			allowed, existingID, _, err := t.ts.CheckFamilyQuota(familyKey, quota.MaxOpenPerFamily)
+			if err != nil {
+				return 0, fmt.Errorf("family_quota 检查失败：%w", err)
+			}
+			if !allowed && overrideReason == "" {
+				return 0, fmt.Errorf("%s", db.FormatFamilyQuotaRejection(existingID, familyKey))
+			}
+		}
+		id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
+		if err != nil {
+			return 0, err
+		}
+		if familyKey != "" {
+			if err := t.ts.SetNodeFamilyKey(id, familyKey); err != nil {
+				_ = t.ts.DiscardOpenIntent(id)
+				return 0, fmt.Errorf("写入 family_key 失败：%w", err)
+			}
+		}
+		return id, nil
+	}
+	var id int64
+	var err error
+	if familyKey != "" {
+		err = t.ts.WithFamilyQuotaLock(familyKey, func() error {
+			var createErr error
+			id, createErr = createIntent()
+			return createErr
+		})
+	} else {
+		id, err = createIntent()
+	}
 	if err != nil {
 		return 0, err
-	}
-	if familyKey != "" {
-		if err := t.ts.SetNodeFamilyKey(id, familyKey); err != nil {
-			_ = t.ts.DiscardOpenIntent(id)
-			return 0, fmt.Errorf("写入 family_key 失败：%w", err)
-		}
 	}
 	// upstream lineage: link each (validated) fact/finding parent → this intent, so
 	// "multiple facts combine into one new intent" is expressible.

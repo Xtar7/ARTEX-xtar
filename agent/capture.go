@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -13,6 +14,29 @@ import (
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 )
+
+// redactToolInput 把不该长期留档的工具入参字段掩码化：store_secret 的 value 是凭据明文，
+// 不能随 tool_use 落进 activity 与拦截审计（模型上下文里的原值无法避免，但落库要脱敏）。
+func redactToolInput(name string, raw json.RawMessage) string {
+	in := string(raw)
+	if name != "store_secret" {
+		return in
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return in
+	}
+	v, ok := m["value"].(string)
+	if !ok || v == "" {
+		return in
+	}
+	m["value"] = db.MaskSecret(v)
+	b, err := json.Marshal(m)
+	if err != nil {
+		return in
+	}
+	return string(b)
+}
 
 // captureRun drives one agent turn-to-completion over Session.Prompt and emits a
 // coalesced ActivityRecord per execution step (tool_use / tool_result / text /
@@ -95,9 +119,9 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			}
 			flush()
 			toolNames[ev.ToolUse.ID] = ev.ToolUse.Name
-			in := string(ev.ToolUse.Input)
+			in := redactToolInput(ev.ToolUse.Name, ev.ToolUse.Input)
 			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
-			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
+			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, json.RawMessage(in))
 			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
 				Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
 		case harness.KindToolResult:

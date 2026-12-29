@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -85,6 +86,28 @@ func (s *ExplorationStore) CheckFamilyQuota(familyKey string, maxOpenPerFamily i
 func (s *ExplorationStore) SetNodeFamilyKey(id int64, familyKey string) error {
 	_, err := s.db.Exec(`UPDATE exploration_nodes SET family_key=$2 WHERE id=$1 AND exploration_id=$3`, id, strings.TrimSpace(familyKey), s.expID)
 	return err
+}
+
+// WithFamilyQuotaLock 用 advisory xact lock 串行化同一 exploration 同一 family_key 的
+// 「检查配额 → 创建意图」临界区，避免并发 add_intent 同时通过检查而超出配额。
+// 锁由独立事务持有到 fn 结束（fn 内部走连接池的写入在锁释放前提交），familyKey 为空直接执行。
+func (s *ExplorationStore) WithFamilyQuotaLock(familyKey string, fn func() error) error {
+	familyKey = strings.TrimSpace(familyKey)
+	if familyKey == "" {
+		return fn()
+	}
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext($1))`, fmt.Sprintf("artex:family:%d:%s", s.expID, familyKey)); err != nil {
+		return err
+	}
+	if err := fn(); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // FamilyStat 是 graph_overview.family_stats 的单族统计。
