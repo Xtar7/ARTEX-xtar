@@ -35,11 +35,13 @@ import type {
   EvidenceBodyPreview,
   ExplorationNodePage,
   ExplorationNodeQuery,
+  FamilyQuotaConfig,
+  FamilyStat,
   Finding,
   FindingAssetTree,
   FindingDeepenResponse,
-  FindingInstance,
   FindingGroupsPage,
+  FindingInstance,
   FindingQuery,
   FindingRetest,
   FindingStats,
@@ -226,6 +228,7 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
   if (q.query?.trim()) p.set("q", q.query.trim());
   if (q.sort) p.set("sort", q.sort);
   if (q.assetScope) p.set("asset_scope", q.assetScope);
+  if (q.sig?.trim()) p.set("sig", q.sig.trim());
   return p;
 }
 
@@ -432,6 +435,8 @@ export const api = {
 
   // 本任务测试范围列表（含继承自来源任务的范围）。
   taskScope: (id: string) => get<{ scope: TaskScopeRow[] }>(`/tasks/${id}/scope`),
+  taskFamilies: (id: string) =>
+    get<{ stats: Record<string, FamilyStat>; quota: FamilyQuotaConfig }>(`/tasks/${encodeURIComponent(id)}/families`),
   // 手动新增一条测试范围（kind=company/root_domain/subdomain/ip/cidr）。
   addTaskScope: (id: string, kind: string, value: string, reason?: string) =>
     post<TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason }),

@@ -9,6 +9,7 @@ import {
   CheckIcon,
   ClockIcon,
   CoinsIcon,
+  LayersIcon,
   ListChecksIcon,
   PencilIcon,
   PlusIcon,
@@ -113,6 +114,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
+  const [families, setFamilies] = React.useState<Awaited<ReturnType<typeof api.taskFamilies>> | null>(null);
   const [coverage, setCoverage] = React.useState<{
     enabled: boolean;
     scope_rows: number;
@@ -387,6 +389,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         setStats(statsResp);
         setIntents(intentsResp);
         setFindings(findingsResp);
+        // 漏洞族统计（§2）：独立请求，失败不影响其它卡片。
+        api
+          .taskFamilies(taskId)
+          .then((f) => {
+            if (!cancelled) setFamilies(f);
+          })
+          .catch(() => {
+            // 下一轮轮询重试
+          });
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
         api
@@ -1067,13 +1078,43 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </Card>
       )}
 
+      {/* 漏洞族统计（§2）：每族 active 意图数、同族 finding 数与冻结启发式提示。 */}
+      {families && Object.keys(families.stats).length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <LayersIcon className="size-4 text-primary" /> 漏洞族
+              <span className="text-muted-foreground text-xs font-normal">
+                （同族 active 上限 {families.quota.max_open_per_family || "不限"}，finding 上限{" "}
+                {families.quota.max_findings_per_family || "不限"}；可在系统设置修改）
+              </span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2">
+            {Object.entries(families.stats)
+              .sort((a, b) => b[1].open - a[1].open || b[1].findings - a[1].findings)
+              .map(([key, stat]) => (
+                <div key={key} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
+                  <code className="max-w-[22rem] truncate font-mono text-xs" title={key}>
+                    {key}
+                  </code>
+                  <div className="ml-auto flex shrink-0 items-center gap-1.5 text-xs">
+                    <span className="text-muted-foreground">active {stat.open}</span>
+                    <span className="text-muted-foreground">finding {stat.findings}</span>
+                    {stat.frozen && <StatusBadge domain="intent" value="blocked" />}
+                  </div>
+                </div>
+              ))}
+          </CardContent>
+        </Card>
+      )}
+
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
         <StatCard label="待领意图" value={open.length} icon={ShieldCheckIcon} sub="frontier 开放" />
         <StatCard label="确认发现" value={taskFindings.length} icon={BugIcon} sub="本任务" />
         <StatCard label="意图总数" value={intents.length} icon={AlertTriangleIcon} sub="本任务全部意图" />
       </div>
-
     </div>
   );
 }

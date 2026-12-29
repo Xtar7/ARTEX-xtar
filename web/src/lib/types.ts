@@ -621,6 +621,8 @@ export interface FindingQuery {
   sort?: "severity" | "time";
   // 资产树节点 key;选中一个节点 = 选中它的整棵子树。空 = 不按资产筛选。
   assetScope?: string;
+  // 根因签名前缀/全量过滤（查重指纹 root_cause_sig）。
+  sig?: string;
 }
 
 // ---- Findings by asset (资产视图) ----
@@ -948,6 +950,18 @@ export interface TrafficHost {
 }
 
 // ---- App settings (runtime toggles) ----
+// ---- 漏洞族软配额（§2） ----
+export interface FamilyStat {
+  open: number;
+  findings: number;
+  frozen: boolean;
+}
+
+export interface FamilyQuotaConfig {
+  max_open_per_family: number;
+  max_findings_per_family: number;
+}
+
 export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
@@ -987,6 +1001,8 @@ export interface Settings {
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
+  // 漏洞族软配额（§2）：同族 active 意图上限 / finding 上限；0 = 不限制。
+  family_quota?: FamilyQuotaConfig;
 }
 
 // ---- 漏洞 IM 推送 ----
@@ -1671,6 +1687,9 @@ export interface SecretReveal {
   id: string;
   secret_id: string;
   label?: string;
+  // reveal = 管理员查看明文；use = worker 通过 use_secret 代发请求
+  action: "reveal" | "use" | string;
+  detail?: string;
   actor: string;
   at: string;
 }

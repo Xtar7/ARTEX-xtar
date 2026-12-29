@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import type { Finding } from "@/lib/types";
@@ -30,8 +31,38 @@ export function FindingInstancesCard({
 }) {
   const [intoId, setIntoId] = React.useState(finding.dup_of ?? "");
   const [busy, setBusy] = React.useState(false);
+  const [candidates, setCandidates] = React.useState<Finding[]>([]);
   const instances = finding.instances ?? [];
   const dupState = finding.dup_state ?? "";
+
+  // 同任务同签名的其它 finding 作为合并目标候选（人工合并时不用手抄 id）。
+  React.useEffect(() => {
+    if (!finding.task_id || !finding.root_cause_sig) return;
+    let alive = true;
+    api
+      .findingsPage({
+        page: 1,
+        pageSize: 50,
+        task: String(finding.task_id),
+        sig: finding.root_cause_sig,
+        sort: "time",
+      })
+      .then((res) => {
+        if (!alive) return;
+        setCandidates(
+          res.items.filter((it) => {
+            const cid = it.finding_id || it.id;
+            return Boolean(cid) && cid !== finding.id;
+          }),
+        );
+      })
+      .catch(() => {
+        // 候选加载失败时退回手填 id
+      });
+    return () => {
+      alive = false;
+    };
+  }, [finding.id, finding.root_cause_sig, finding.task_id]);
 
   const merge = async () => {
     const target = intoId.trim();
@@ -88,12 +119,33 @@ export function FindingInstancesCard({
             </span>
             {!readOnly && (
               <>
-                <Input
-                  value={intoId}
-                  onChange={(e) => setIntoId(e.target.value)}
-                  placeholder="目标 finding id"
-                  className="h-7 w-36 text-sm"
-                />
+                {candidates.length > 0 ? (
+                  <Select value={intoId} onValueChange={setIntoId}>
+                    <SelectTrigger size="sm" className="h-7 w-64 text-xs">
+                      <SelectValue placeholder="选择合并目标（同族 finding）" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {candidates.map((c) => {
+                        const cid = c.finding_id || c.id;
+                        return (
+                          <SelectItem key={cid} value={cid}>
+                            #{cid} · {c.name || c.vulnclass || c.summary.slice(0, 24)}
+                          </SelectItem>
+                        );
+                      })}
+                      {intoId && !candidates.some((c) => (c.finding_id || c.id) === intoId) ? (
+                        <SelectItem value={intoId}>#{intoId}</SelectItem>
+                      ) : null}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <Input
+                    value={intoId}
+                    onChange={(e) => setIntoId(e.target.value)}
+                    placeholder="目标 finding id"
+                    className="h-7 w-36 text-sm"
+                  />
+                )}
                 <Button size="sm" variant="outline" disabled={busy} onClick={merge}>
                   <MergeIcon data-icon="inline-start" /> 合并
                 </Button>

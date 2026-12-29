@@ -230,6 +230,8 @@ export function SecretsTab({ taskId }: { taskId: string }) {
               <TableRow>
                 <TableHead>时间</TableHead>
                 <TableHead>凭据</TableHead>
+                <TableHead>动作</TableHead>
+                <TableHead>详情</TableHead>
                 <TableHead>操作者</TableHead>
               </TableRow>
             </TableHeader>
@@ -239,6 +241,15 @@ export function SecretsTab({ taskId }: { taskId: string }) {
                   <TableCell className="whitespace-nowrap text-muted-foreground text-xs">{fmtTime(r.at)}</TableCell>
                   <TableCell>
                     {r.label || "—"} <span className="font-mono text-muted-foreground text-xs">#{r.secret_id}</span>
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap text-xs">
+                    {r.action === "use" ? "代发请求" : "查看明文"}
+                  </TableCell>
+                  <TableCell
+                    className="max-w-[22rem] truncate font-mono text-muted-foreground text-xs"
+                    title={r.detail}
+                  >
+                    {r.detail || "—"}
                   </TableCell>
                   <TableCell>{r.actor}</TableCell>
                 </TableRow>

@@ -2,7 +2,15 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  CpuIcon,
+  FlaskConicalIcon,
+  KeyboardIcon,
+  LayersIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -38,6 +46,10 @@ export default function SystemSettingsPage() {
   const [pyInterp, setPyInterp] = React.useState("");
   const [workers, setWorkers] = React.useState("3");
   const [savingWorkers, setSavingWorkers] = React.useState(false);
+  // 漏洞族软配额：同族 active 意图上限 / finding 上限，0 = 不限制。
+  const [familyMaxOpen, setFamilyMaxOpen] = React.useState("1");
+  const [familyMaxFindings, setFamilyMaxFindings] = React.useState("1");
+  const [savingFamilyQuota, setSavingFamilyQuota] = React.useState(false);
   // 操作约束注入范围(默认都开)。
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
@@ -57,6 +69,8 @@ export default function SystemSettingsPage() {
     setGlobalProxyInput(s.global_proxy ?? "");
     setPyInterp(s.python_interpreter ?? "");
     setWorkers(String(s.workers ?? 3));
+    setFamilyMaxOpen(String(s.family_quota?.max_open_per_family ?? 1));
+    setFamilyMaxFindings(String(s.family_quota?.max_findings_per_family ?? 1));
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
@@ -77,6 +91,26 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingWorkers(false));
+  };
+
+  const saveFamilyQuota = () => {
+    const maxOpen = Number(familyMaxOpen);
+    const maxFindings = Number(familyMaxFindings);
+    if (!Number.isInteger(maxOpen) || maxOpen < 0 || !Number.isInteger(maxFindings) || maxFindings < 0) {
+      toast.error("配额必须是不小于 0 的整数（0 表示不限制）");
+      return;
+    }
+    setSavingFamilyQuota(true);
+    api
+      .setSettings({
+        family_quota: { max_open_per_family: maxOpen, max_findings_per_family: maxFindings },
+      })
+      .then((s) => {
+        apply(s);
+        toast.success("已保存漏洞族配额（下一轮 add_intent 生效）");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingFamilyQuota(false));
   };
 
   const savePython = () => {
@@ -444,8 +478,8 @@ export default function SystemSettingsPage() {
               记录代理，独立于流量捕获。
               <br />
               来源可选 <b>DuckDuckGo（ddgs）</b>（无需 Key）、<b>Brave（免费版）</b>（需填写 Brave API Key）、{" "}
-              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各
-              Agent 的网络搜索开关不可用。
+              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各 Agent
+              的网络搜索开关不可用。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -671,6 +705,51 @@ export default function SystemSettingsPage() {
                 onChange={(e) => setWorkers(e.target.value)}
               />
               <Button onClick={saveWorkers} disabled={!loaded || savingWorkers}>
+                保存
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <LayersIcon className="size-4" />
+              漏洞族软配额
+            </CardTitle>
+            <CardDescription>
+              限制同一漏洞族（family_key / 根因签名）同时进行的意图数与 finding
+              数，避免规划者在同一根因上重复铺开。超出时 add_intent 会拒绝，规划者带 override_reason 可放行并留痕。
+              <b>0 表示不限制</b>；修改后下一轮 add_intent 立即生效。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <Label htmlFor="family-max-open" className="text-sm font-normal text-muted-foreground">
+                同族 active 意图上限
+              </Label>
+              <Input
+                id="family-max-open"
+                type="number"
+                min={0}
+                className="w-24 font-mono text-sm"
+                value={familyMaxOpen}
+                disabled={!loaded || savingFamilyQuota}
+                onChange={(e) => setFamilyMaxOpen(e.target.value)}
+              />
+              <Label htmlFor="family-max-findings" className="text-sm font-normal text-muted-foreground">
+                同族 finding 上限
+              </Label>
+              <Input
+                id="family-max-findings"
+                type="number"
+                min={0}
+                className="w-24 font-mono text-sm"
+                value={familyMaxFindings}
+                disabled={!loaded || savingFamilyQuota}
+                onChange={(e) => setFamilyMaxFindings(e.target.value)}
+              />
+              <Button onClick={saveFamilyQuota} disabled={!loaded || savingFamilyQuota}>
                 保存
               </Button>
             </div>

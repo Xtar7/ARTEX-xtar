@@ -795,6 +795,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerFindingTraffic(mux)
 	s.registerFindingInstances(mux)
 	s.registerSecrets(mux)
+	s.registerFamilies(mux)
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
@@ -3365,6 +3366,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		// 漏洞族软配额（§2）：同族 active 意图上限 / finding 上限，0 = 不限制。
+		"family_quota": s.m.pg.FamilyQuotaConfig(),
 	}
 }
 
@@ -3437,6 +3440,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled    *bool   `json:"notify_enabled"`
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		// 漏洞族软配额（§2）。0 表示不限制；即时生效（add_intent 每次热读）。
+		FamilyQuota *db.FamilyQuotaConfig `json:"family_quota"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3488,6 +3493,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.m.pg.SetSetting(settingNotifyDigestMinutes, strconv.Itoa(*req.NotifyDigestMins)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.FamilyQuota != nil {
+		cfg := *req.FamilyQuota
+		if cfg.MaxOpenPerFamily < 0 || cfg.MaxFindingsPerFamily < 0 {
+			writeErr(w, 400, "family_quota 上限不能为负数（0 表示不限制）")
+			return
+		}
+		b, _ := json.Marshal(cfg)
+		if err := s.m.pg.SetSetting(db.FamilyQuotaSettingKey, string(b)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
