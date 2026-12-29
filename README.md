@@ -80,6 +80,25 @@ AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 - 测试范围列表默认展示部分条目，底部统一展开 / 收起，不额外增加按钮。
 - 复测记录以结构化 Markdown 复制，便于直接粘贴到工单或报告。
 
+### 漏洞查重与同族实例
+
+- **服务端查重指纹**：`report_finding` 可传 `root_cause`（根因签名：`入口处理器｜参数或 sink｜缺的校验`）、`endpoint`、`param`，服务端按 `sha1(vulnclass|归一化路由|param|kindTag)` 生成 `root_cause_sig`（路由去 host、去区域前缀、`/p/v5→/v5`、动态段→`{id}`）。同任务、同签名且未合并的最新 finding 命中时**不新建 finding**，只追加一条同族实例并返回 `duplicate=true`、`dup_of` 与处理提示；确属新根因可传 `force_new=true`。
+- **实例 ≠ 证据**：同族出现位置记在 `finding_instances`（host / endpoint / param / 说明），证据仍走流量绑定与复测；finding 详情页展示「同族实例」卡片与根因签名。
+- **人工合并 / 拆分**：重复候选或已合并的 finding 可一键合并到同族目标（候选下拉，不必手抄 id）或拆开为独立漏洞；合并时实例与资产取并集，不做自动合并。
+- **列表筛选**：发现页支持按根因签名 `sig` 筛选，行内显示「同族实例 N / 重复候选 / 已合并」徽标。
+
+### 漏洞族软配额
+
+- 同一漏洞族（`family_key` 或根因签名）默认同时只允许 1 条 active（open/running）意图、1 条 finding；`add_intent` 超限时被拒绝并提示已有意图 id，规划者可带 `family_key` 与 `override_reason` 放行（记录 `approver=planner` 留痕）。
+- `family_key` 未显式传入时从意图 summary 的「同族:」行兜底解析；为空则不限额（旧行为不变）。
+- 配额在「系统设置 → 漏洞族软配额」热改（0 表示不限制）；任务总览「漏洞族」卡片展示每族 active 意图数、同族 finding 数及冻结族提示（无 active、有结束意图且 0 finding 的族标记为冻结）。
+
+### 凭据库（secrets）
+
+- **加密存储**：AES-256-GCM（密钥来自 `ARTEX_SECRET_KEY`，32 字节 base64 或 64 位 hex）；未配置时凭据接口统一返回 503，不影响其它功能。同任务同值按 HMAC 指纹去重，跨任务互不可见。
+- **永不回显明文**：列表接口只返回掩码（保留前 2 位与尾 4 位）、类型、来源与验证状态；查看明文走 `reveal` 接口并写入审计；任务详情「凭据」Tab 支持手动录入、查看、删除与审计记录查看。
+- **工具层严格方案**：worker 通过 `store_secret` 写入凭据（只回掩码与 `secret_ref:#<id>`）、`list_secrets` 查看元信息；验证凭据用 `use_secret(secret_id, method, url, headers, body)`，在 `headers`/`body` 中用 `{{secret}}` 占位，由服务端内存解密替换后代发请求，模型只拿到脱敏回执（凭据处显示 `secret_ref:#<id>`，响应片段脱敏），明文不进入 LLM 上下文、fact、finding、报告与 activity。目标 host 必须是本任务已登记资产（域名含子域 / IP / CIDR），不跟随重定向；成功或失败都会写入使用审计。
+
 ### LLM 故障转移
 
 - 任务可配置**有序的 LLM 故障转移链**：某个配置额度耗尽或连续报错时自动切到下一个，任务不中断；也支持全局 LLM 池。
@@ -249,6 +268,8 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 可选：`ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` / `ARTEX_LLM_PROXY`。
 
 **并发**：每个任务的 work agent 数在「系统设置」里配置（默认 3）。
+
+**凭据库**：`export ARTEX_SECRET_KEY=$(openssl rand -base64 32)`（32 字节 base64 或 64 位 hex）。未配置时凭据相关接口返回 503，其余功能不受影响；密钥用于加密 `secrets` 表，变更后旧密文将无法解密，请妥善备份。
 
 **常用参数**：`./start.sh -addr :8787 -proxy :8788`（`-addr` 前端+API，`-proxy` 流量录制代理）。启动脚本会把参数原样透传给 `artex`。
 
