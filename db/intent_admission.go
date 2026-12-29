@@ -165,11 +165,11 @@ func ParseFamilyKeyFromSummary(summary string) string {
 		if rest == "" {
 			continue
 		}
-		fields := strings.Fields(rest)
-		if len(fields) == 0 {
-			continue
+		// 首项：遇到空白或常见分隔符即截断（如 "fam-123 深化第2级"、"根因A，阶梯：..."）。
+		if idx := strings.IndexAny(rest, " \t\r\n，,；;｜|"); idx >= 0 {
+			rest = rest[:idx]
 		}
-		key := strings.Trim(fields[0], " \t，,。；;｜|（）()[]【】\"'`")
+		key := strings.Trim(rest, " \t，,。；;｜|（）()[]【】\"'`")
 		if key != "" {
 			return key
 		}

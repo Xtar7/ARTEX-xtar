@@ -76,6 +76,20 @@ func normalizeRoute(raw string, requireMulti bool) string {
 	if raw == "" {
 		return ""
 	}
+	// 允许 "GET /v5/xxx" 或 "POST https://host/v5/xxx" 形式：先取出真正的路径/URL token。
+	if fields := strings.Fields(raw); len(fields) > 1 {
+		picked := ""
+		for _, f := range fields {
+			if strings.HasPrefix(f, "/") || strings.Contains(f, "://") {
+				picked = f
+				break
+			}
+		}
+		if picked == "" {
+			return ""
+		}
+		raw = picked
+	}
 	path := raw
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
@@ -83,28 +97,6 @@ func normalizeRoute(raw string, requireMulti bool) string {
 			return ""
 		}
 		path = u.Path
-	} else {
-		// 允许 "GET /v5/xxx" 或 "POST https://host/v5/xxx" 形式：取最后一个以 / 开头的 token。
-		fields := strings.Fields(raw)
-		if len(fields) > 1 {
-			path = ""
-			for _, f := range fields {
-				if strings.HasPrefix(f, "/") || strings.Contains(f, "://") {
-					path = f
-					break
-				}
-			}
-			if path == "" {
-				return ""
-			}
-			if strings.Contains(path, "://") {
-				u, err := url.Parse(path)
-				if err != nil {
-					return ""
-				}
-				path = u.Path
-			}
-		}
 	}
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]

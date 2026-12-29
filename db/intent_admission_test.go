@@ -1,9 +1,6 @@
 package db
 
-import (
-	"context"
-	"testing"
-)
+import "testing"
 
 func TestParseFamilyKeyFromSummary(t *testing.T) {
 	cases := map[string]string{
@@ -51,7 +48,6 @@ func TestFamilyQuotaConfigAndStats(t *testing.T) {
 	}
 	defer d.DeleteTask(tk.ID)
 	es := d.Exploration(tk.ExplorationID)
-	ctx := context.Background()
 
 	id1, err := es.AddIntent(map[string]any{"summary": "a"}, 5, nil, "planner")
 	if err != nil {
