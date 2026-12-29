@@ -1006,10 +1006,10 @@ export interface Settings {
 }
 
 // 凭据库密钥状态（系统设置页，GET/PUT /api/settings/secret-key）。
-// source：env=环境变量提供（页面只读）；settings=系统设置保存；""=未配置。
+// source：settings=系统设置保存；""=未配置（密钥只在页面配置，不读环境变量）。
 export interface SecretKeyStatus {
   configured: boolean;
-  source: "env" | "settings" | "";
+  source: "settings" | "";
   editable: boolean;
   key: string; // 仅 source=settings 时返回完整密钥（供备份/复制）
   preview: string;

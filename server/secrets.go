@@ -20,8 +20,8 @@ import (
 )
 
 // 秘密库 HTTP 接口与工具层实现（docs/spec-dedupe-family-secrets.md §3）。
-// 未配置密钥（环境变量 ARTEX_SECRET_KEY 或系统设置 secret_key 都没有）时
-// 所有 /api/secrets* 接口返回 503，其余功能不受影响。
+// 未配置密钥（系统设置 → 凭据库密钥 未生成）时所有 /api/secrets* 接口返回 503，
+// 其余功能不受影响。
 
 const secretPlaceholder = "{{secret}}"
 

@@ -54,15 +54,6 @@ func TestSecretCrypto(t *testing.T) {
 	if got := RedactSecrets("token=SuperSecret123 end", []string{"SuperSecret123"}); strings.Contains(got, "SuperSecret123") || !strings.Contains(got, "Su****t123") {
 		t.Fatalf("redact: %q", got)
 	}
-	// 密钥环境变量解析
-	t.Setenv("ARTEX_SECRET_KEY", base64.StdEncoding.EncodeToString(key))
-	if got, err := LoadSecretKey(); err != nil || !bytes.Equal(got, key) {
-		t.Fatalf("load key: %v", err)
-	}
-	t.Setenv("ARTEX_SECRET_KEY", "")
-	if _, err := LoadSecretKey(); !errors.Is(err, ErrSecretKeyMissing) {
-		t.Fatalf("missing key should error: %v", err)
-	}
 }
 
 func TestSecretsCRUD(t *testing.T) {

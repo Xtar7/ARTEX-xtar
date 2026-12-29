@@ -280,7 +280,7 @@ export function SecretsTab({ taskId }: { taskId: string }) {
             <KeyRoundIcon className="size-4" /> 凭据库
           </h2>
           <p className="text-muted-foreground text-xs">
-            加密存储，列表永远只显示掩码；明文只在查看时经审计接口返回。未配置 ARTEX_SECRET_KEY 时不可用。
+            加密存储，列表永远只显示掩码；明文只在查看时经审计接口返回。需先在「系统设置 → 凭据库密钥」生成密钥后可用。
           </p>
         </div>
         <Button size="sm" variant="outline" onClick={() => void load()} disabled={busy || loading}>

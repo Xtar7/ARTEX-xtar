@@ -16,18 +16,36 @@ import (
 	"github.com/Xtar7/ARTEX-xtar/db"
 )
 
+// setTestSecretKey 直接写入/清空 settings.secret_key（凭据库密钥不再读取环境变量），
+// 并在测试结束时恢复原值，避免污染共享测试库。
+func setTestSecretKey(t *testing.T, pg *db.DB, raw string) {
+	t.Helper()
+	old, had, _ := pg.GetSetting(db.SecretKeySettingKey)
+	if raw == "" {
+		_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, db.SecretKeySettingKey)
+	} else if err := pg.SetSetting(db.SecretKeySettingKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if had {
+			_ = pg.SetSetting(db.SecretKeySettingKey, old)
+		} else {
+			_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, db.SecretKeySettingKey)
+		}
+	})
+}
+
 func TestSecretsAPI(t *testing.T) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARTEX_SECRET_KEY", base64.StdEncoding.EncodeToString(key))
-
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	defer m.Close()
+	setTestSecretKey(t, m.pg, base64.StdEncoding.EncodeToString(key))
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
 	h := s.Handler()
@@ -141,12 +159,12 @@ func TestSecretsAPI(t *testing.T) {
 }
 
 func TestSecretsAPIKeyMissing(t *testing.T) {
-	t.Setenv("ARTEX_SECRET_KEY", "")
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	defer m.Close()
+	setTestSecretKey(t, m.pg, "")
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
 	h := s.Handler()
@@ -206,7 +224,7 @@ func TestSecretServiceUseStrict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARTEX_SECRET_KEY", base64.StdEncoding.EncodeToString(key))
+	setTestSecretKey(t, m.pg, base64.StdEncoding.EncodeToString(key))
 
 	sv := &secretService{pg: m.pg}
 	res, err := sv.Use(context.Background(), task.ID, sec.ID, agent.SecretUseRequest{
@@ -312,9 +330,8 @@ func TestSecretServiceUseStrict(t *testing.T) {
 }
 
 // TestSecretKeySettingsAPI 验证系统设置页的密钥管理：页面生成/重置密钥、轮换时迁移已有凭据、
-// 环境变量优先级（env 存在时页面只读）。
+// 无旧密钥时粘贴可解密存量数据的密钥可被采纳。
 func TestSecretKeySettingsAPI(t *testing.T) {
-	t.Setenv("ARTEX_SECRET_KEY", "")
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
@@ -419,20 +436,8 @@ func TestSecretKeySettingsAPI(t *testing.T) {
 		t.Fatalf("reveal after custom key: code=%d out=%v", code, out)
 	}
 
-	// 6) 环境变量优先：页面只读，PUT 拒绝
-	t.Setenv("ARTEX_SECRET_KEY", key1Raw)
-	code, out = do("GET", "/api/settings/secret-key", nil)
-	if code != 200 || out["source"] != "env" || out["editable"] != false {
-		t.Fatalf("env status: code=%d out=%v", code, out)
-	}
-	code, _ = do("PUT", "/api/settings/secret-key", map[string]any{"generate": true})
-	if code != 409 {
-		t.Fatalf("env locked PUT should 409, got %d", code)
-	}
-
-	// 7) 从 env 切回页面管理：settings 里没有旧密钥但有存量凭据时，
+	// 6) settings 里没有旧密钥（例如被手动清掉）但有存量凭据时：
 	//    粘贴能解开存量数据的密钥应被采纳；解不开的密钥拒绝。
-	t.Setenv("ARTEX_SECRET_KEY", "")
 	_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, db.SecretKeySettingKey)
 	code, _ = do("PUT", "/api/settings/secret-key", map[string]any{"key": key1Raw})
 	if code != 409 {

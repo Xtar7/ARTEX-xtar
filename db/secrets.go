@@ -12,24 +12,24 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 )
 
 // 秘密库（docs/spec-dedupe-family-secrets.md §3）：
-//   - AES-256-GCM 加密存储（value_enc = nonce || ciphertext），密钥来自 ARTEX_SECRET_KEY；
+//   - AES-256-GCM 加密存储（value_enc = nonce || ciphertext），密钥保存在 settings.secret_key，
+//     由「系统设置 → 凭据库密钥」页面生成/管理；
 //   - value_fp = hmac-sha256(key, value) 前 16 hex，用于同任务去重；
 //   - 列表永远只返回掩码/指纹/元信息；明文唯一出口是 RevealSecret（写 secret_reveals 审计）。
 var (
-	ErrSecretKeyMissing = errors.New("秘密库未启用：未配置密钥（请在「系统设置 → 凭据库密钥」生成，或设置环境变量 ARTEX_SECRET_KEY）")
-	ErrSecretKeyBad     = errors.New("ARTEX_SECRET_KEY 格式错误：需为 32 字节的 base64（或 64 位 hex）")
+	ErrSecretKeyMissing = errors.New("秘密库未启用：未配置密钥（请在「系统设置 → 凭据库密钥」生成）")
+	ErrSecretKeyBad     = errors.New("凭据库密钥格式错误：需为 32 字节的 base64（或 64 位 hex）")
 	ErrSecretNotFound   = errors.New("secret not found")
 	ErrSecretDecrypt    = errors.New("secret 密文校验失败（密钥不匹配或数据被篡改）")
 )
 
 // SecretKeySettingKey 是 settings 表里保存凭据库密钥（标准 base64）的键。
-// 环境变量 ARTEX_SECRET_KEY 存在时优先于它（见 ResolveSecretKey）。
+// 密钥只在系统设置页维护，不读取环境变量。
 const SecretKeySettingKey = "secret_key"
 
 // ParseSecretKey 解析密钥字符串：32 字节 base64（标准或无填充）或 64 位 hex。
@@ -52,25 +52,9 @@ func ParseSecretKey(raw string) ([]byte, error) {
 	return nil, ErrSecretKeyBad
 }
 
-// LoadSecretKey 从环境变量 ARTEX_SECRET_KEY 解析 32 字节密钥。
-func LoadSecretKey() ([]byte, error) {
-	raw := strings.TrimSpace(os.Getenv("ARTEX_SECRET_KEY"))
-	if raw == "" {
-		return nil, ErrSecretKeyMissing
-	}
-	return ParseSecretKey(raw)
-}
-
-// ResolveSecretKey 解析当前生效的凭据库密钥：环境变量 ARTEX_SECRET_KEY 优先，
-// 其次 settings 表的 secret_key（系统设置页维护）。source 为 "env" / "settings" / ""。
+// ResolveSecretKey 解析当前生效的凭据库密钥（settings.secret_key，系统设置页维护）。
+// source 为 "settings"（已配置）或 ""（未配置）；保留该返回值以兼容调用方与接口字段。
 func (d *DB) ResolveSecretKey() (key []byte, source string, err error) {
-	if raw := strings.TrimSpace(os.Getenv("ARTEX_SECRET_KEY")); raw != "" {
-		k, perr := ParseSecretKey(raw)
-		if perr != nil {
-			return nil, "env", perr
-		}
-		return k, "env", nil
-	}
 	raw, ok, gerr := d.GetSetting(SecretKeySettingKey)
 	if gerr != nil {
 		return nil, "", gerr

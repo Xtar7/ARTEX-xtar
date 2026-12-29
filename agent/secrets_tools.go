@@ -61,7 +61,7 @@ func (t *ToolSet) listSecrets() actool.CoreTool {
 		obj(map[string]any{}),
 		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 			if t.secrets == nil {
-				return actool.Errorf("秘密库未启用（未配置密钥：请在「系统设置 → 凭据库密钥」生成，或设置环境变量 ARTEX_SECRET_KEY）"), nil
+				return actool.Errorf("秘密库未启用（未配置密钥：请在「系统设置 → 凭据库密钥」生成）"), nil
 			}
 			taskID := t.secretsTaskID()
 			if taskID <= 0 {
@@ -95,7 +95,7 @@ func (t *ToolSet) storeSecret() actool.CoreTool {
 		}, "value"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.secrets == nil {
-				return actool.Errorf("秘密库未启用（未配置密钥：请在「系统设置 → 凭据库密钥」生成，或设置环境变量 ARTEX_SECRET_KEY）"), nil
+				return actool.Errorf("秘密库未启用（未配置密钥：请在「系统设置 → 凭据库密钥」生成）"), nil
 			}
 			taskID := t.secretsTaskID()
 			if taskID <= 0 {
@@ -139,7 +139,7 @@ func (t *ToolSet) useSecret() actool.CoreTool {
 		}, "secret_id", "url"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.secrets == nil {
-				return actool.Errorf("秘密库未启用（未配置密钥：请在「系统设置 → 凭据库密钥」生成，或设置环境变量 ARTEX_SECRET_KEY）"), nil
+				return actool.Errorf("秘密库未启用（未配置密钥：请在「系统设置 → 凭据库密钥」生成）"), nil
 			}
 			taskID := t.secretsTaskID()
 			if taskID <= 0 {

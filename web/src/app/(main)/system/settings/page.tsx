@@ -41,10 +41,35 @@ import type { SecretKeyStatus, Settings } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
 
-function secretKeyStatusLabel(st: SecretKeyStatus | null): string {
-  if (!st?.configured) return "未配置";
-  if (st.source === "env") return `已启用 · 环境变量提供${st.preview ? `（${st.preview}）` : ""}`;
-  return "已启用 · 系统设置";
+// copyText 兼容非安全上下文：HTTP + IP 访问时 navigator.clipboard 不可用，
+// 此时退回隐藏 textarea + execCommand，保证密钥隐藏（星号）或显示时都能一键复制。
+async function copyText(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // 权限被拒或非安全上下文：继续走下面的兜底方案
+    }
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-1000px";
+    ta.style.left = "-1000px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export default function SystemSettingsPage() {
@@ -188,12 +213,9 @@ export default function SystemSettingsPage() {
   const copySecretKey = async () => {
     const k = secretKey?.key || "";
     if (!k) return;
-    try {
-      await navigator.clipboard.writeText(k);
-      toast.success("密钥已复制，请妥善保存");
-    } catch {
-      toast.error("复制失败，请显示后手动复制");
-    }
+    const ok = await copyText(k);
+    if (ok) toast.success("密钥已复制，请妥善保存");
+    else toast.error("复制失败，请手动选中密钥文本复制");
   };
 
   const savePython = () => {
@@ -858,15 +880,14 @@ export default function SystemSettingsPage() {
             <CardDescription>
               用于加密任务凭据库（secrets）。未配置时「凭据」Tab 与 list_secrets / store_secret / use_secret
               均不可用。更换密钥会自动用旧密钥解密、新密钥重新加密已有凭据（当前共 {secretKey?.secret_count ?? 0}{" "}
-              条），但密钥丢失后旧密文无法恢复，<b>请复制并妥善备份</b>。环境变量 ARTEX_SECRET_KEY
-              优先级更高，设置后本页只读。
+              条），但密钥丢失后旧密文无法恢复，<b>请复制并妥善备份</b>。密钥保存在数据库，重启或重建容器都不会丢失。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
             <Label htmlFor="secret-key" className="text-sm font-normal text-muted-foreground">
               凭据库密钥
               {secretKey?.configured ? (
-                <span className="ml-2 text-xs text-emerald-500">{secretKeyStatusLabel(secretKey)}</span>
+                <span className="ml-2 text-xs text-emerald-500">已启用</span>
               ) : (
                 <span className="ml-2 text-xs text-amber-500">未配置</span>
               )}
@@ -878,11 +899,7 @@ export default function SystemSettingsPage() {
                 autoComplete="off"
                 spellCheck={false}
                 className="font-mono text-xs"
-                placeholder={
-                  secretKey?.source === "env"
-                    ? "由环境变量 ARTEX_SECRET_KEY 提供"
-                    : "32 字节 base64 或 64 位 hex；粘贴自定义密钥，或点下方随机生成"
-                }
+                placeholder="32 字节 base64 或 64 位 hex；粘贴自定义密钥，或点下方随机生成"
                 value={secretKeyInput}
                 disabled={!secretKey?.editable || savingSecretKey}
                 onChange={(e) => setSecretKeyInput(e.target.value)}
@@ -929,16 +946,10 @@ export default function SystemSettingsPage() {
                 <span className="text-muted-foreground ml-auto font-mono text-xs">{secretKey.preview}</span>
               )}
             </div>
-            {secretKey?.editable ? (
-              <p className="text-muted-foreground text-xs leading-relaxed">
-                自定义密钥须为 32 字节 base64 或 64 位
-                hex；点「随机生成并重置」会生成新的随机密钥，并自动用新密钥重新加密已有凭据。
-              </p>
-            ) : (
-              <p className="text-muted-foreground text-xs leading-relaxed">
-                当前由环境变量 ARTEX_SECRET_KEY 提供，页面不可修改；如需在页面管理，请移除该环境变量并重启服务。
-              </p>
-            )}
+            <p className="text-muted-foreground text-xs leading-relaxed">
+              自定义密钥须为 32 字节 base64 或 64 位
+              hex；点「随机生成并重置」会生成新的随机密钥，并自动用新密钥重新加密已有凭据。
+            </p>
           </CardContent>
         </Card>
 

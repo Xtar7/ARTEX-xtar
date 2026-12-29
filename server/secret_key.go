@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/Xtar7/ARTEX-xtar/db"
@@ -17,9 +16,9 @@ import (
 
 // 凭据库密钥管理（系统设置页）。
 //
-// 生效顺序：环境变量 ARTEX_SECRET_KEY（只读，页面不可改）> settings.secret_key（页面维护）。
-// 页面可以随机生成新密钥或粘贴自定义密钥；更换时会把已有凭据用旧密钥解密、新密钥重加密
-// 并重算 HMAC 指纹（同一事务），旧密钥不可用且已有凭据时拒绝更换，避免把存量凭据变成废文。
+// 密钥只保存在 settings.secret_key（页面维护，不读取环境变量）。页面可以随机生成新密钥
+// 或粘贴自定义密钥；更换时会把已有凭据用旧密钥解密、新密钥重加密并重算 HMAC 指纹
+// （同一事务），旧密钥不可用且已有凭据时拒绝更换，避免把存量凭据变成废文。
 // 密钥不进入扁平 /api/settings 的回显，只通过本文件的两个接口返回。
 
 func (s *Server) registerSecretKey(mux *http.ServeMux) {
@@ -54,24 +53,21 @@ func maskKeyString(s string) string {
 // buildSecretKeyStatus 汇总当前密钥状态（调用方需持有 secretKeyMu 读锁或写锁）。
 func (s *Server) buildSecretKeyStatus(ctx context.Context) (secretKeyStatus, error) {
 	var st secretKeyStatus
-	key, source, err := s.m.pg.ResolveSecretKey()
+	key, _, err := s.m.pg.ResolveSecretKey()
 	switch {
 	case err == nil:
 		st.Configured = true
-		st.Source = source
-		st.Editable = source != "env"
-		if source == "settings" {
-			if raw, ok, gerr := s.m.pg.GetSetting(db.SecretKeySettingKey); gerr == nil && ok {
-				st.Key = strings.TrimSpace(raw)
-			}
+		st.Source = "settings"
+		st.Editable = true
+		if raw, ok, gerr := s.m.pg.GetSetting(db.SecretKeySettingKey); gerr == nil && ok {
+			st.Key = strings.TrimSpace(raw)
 		}
 		st.Preview = maskKeyString(base64.StdEncoding.EncodeToString(key))
 	case errors.Is(err, db.ErrSecretKeyMissing):
 		st.Editable = true
 	default:
-		// 格式错误（env 或 settings 里的值不合法）：页面展示错误，不当作已配置。
-		st.Editable = source != "env"
-		st.Source = source
+		// 格式错误（settings 里保存的值不合法）：页面展示错误，不当作已配置。
+		st.Editable = true
 		return st, err
 	}
 	n, cerr := s.m.pg.CountSecrets(ctx)
@@ -106,11 +102,6 @@ func (s *Server) putSecretKey(w http.ResponseWriter, r *http.Request) {
 	// 写锁：与加解密/写入凭据的读锁互斥，避免轮换中途有旧密钥写入的新记录。
 	s.secretKeyMu.Lock()
 	defer s.secretKeyMu.Unlock()
-
-	if strings.TrimSpace(os.Getenv("ARTEX_SECRET_KEY")) != "" {
-		writeErr(w, 409, "当前密钥由环境变量 ARTEX_SECRET_KEY 提供，页面不可修改；如需在页面管理，请移除该环境变量后重启")
-		return
-	}
 
 	var newRaw string
 	var newKey []byte
