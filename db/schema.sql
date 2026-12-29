@@ -1456,3 +1456,11 @@ CREATE TABLE IF NOT EXISTS secret_reveals (
     at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_secret_reveals_secret ON secret_reveals(secret_id, id DESC);
+
+-- =====================================================================
+-- R. 秘密库加固：使用审计（§3.6 后续）
+-- =====================================================================
+-- secret_reveals 同时记录两类敏感操作：reveal（管理员查看明文）与 use（use_secret 代发请求）。
+-- detail 存脱敏后的摘要（如 "POST https://host/path -> 200"），绝不存明文。
+ALTER TABLE secret_reveals ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'reveal';
+ALTER TABLE secret_reveals ADD COLUMN IF NOT EXISTS detail TEXT NOT NULL DEFAULT '';

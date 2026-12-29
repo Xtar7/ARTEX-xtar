@@ -309,6 +309,17 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("url 必须是 http/https 完整地址")
 	}
+	// 目标 host 必须是本任务已登记资产（域名含子域 / IP / CIDR），防止凭据被外带到任意地址。
+	allow, err := sv.pg.TaskHostAllowlist(ctx, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("校验目标 host 失败：%w", err)
+	}
+	if allow.Empty() {
+		return nil, fmt.Errorf("本任务未登记测试资产，无法校验目标 host %q；请先用 insert_assets 登记目标域名/IP，再调用 use_secret", u.Hostname())
+	}
+	if !allow.Allows(u.Hostname()) {
+		return nil, fmt.Errorf("目标 host %q 不在本任务测试资产范围内，拒绝用凭据请求；请先登记资产，或改用其它方式验证", u.Hostname())
+	}
 	headers := make(map[string]string, len(req.Headers))
 	substituted := false
 	for k, v := range req.Headers {
@@ -346,9 +357,13 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
 		}
 	}
-	client := &http.Client{Timeout: 30 * time.Second, Transport: tr}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
+		// 不跟随重定向：避免凭据随自定义头被带到范围外的 host。
+		return http.ErrUseLastResponse
+	}}
 
 	// 回执里的请求摘要：凭据处替换为 secret_ref:#id（绝不回传明文）。
+	maskedURL := redactToRef(rawURL, value, sec.ID)
 	maskedHeaders := make(map[string]string, len(req.Headers))
 	for k, v := range req.Headers {
 		maskedHeaders[k] = truncateRunes(redactToRef(v, value, sec.ID), 300)
@@ -356,7 +371,7 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 	res := &agent.SecretUseResult{
 		SecretRef:          fmt.Sprintf("secret_ref:#%d", sec.ID),
 		Method:             method,
-		URL:                redactToRef(rawURL, value, sec.ID),
+		URL:                maskedURL,
 		RequestHeaders:     maskedHeaders,
 		RequestBodyLen:     len(body),
 		RequestBodyPreview: truncateRunes(redactToRef(req.Body, value, sec.ID), 500),
@@ -367,6 +382,8 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 		_ = sv.pg.MarkSecretUsed(ctx, taskID, secretID, false)
 		res.VerifyStatus = "used_failed"
 		res.Error = db.RedactSecrets(err.Error(), []string{value})
+		_ = sv.pg.RecordSecretUse(ctx, taskID, secretID, "worker",
+			fmt.Sprintf("%s %s → 请求失败：%s", method, maskedURL, res.Error))
 		return res, nil
 	}
 	defer resp.Body.Close()
@@ -381,6 +398,7 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 	if err := sv.pg.MarkSecretUsed(ctx, taskID, secretID, ok); err != nil {
 		res.Error = "回执已生成，但更新 verify_status 失败：" + err.Error()
 	}
+	_ = sv.pg.RecordSecretUse(ctx, taskID, secretID, "worker", fmt.Sprintf("%s %s → %d", method, maskedURL, resp.StatusCode))
 	if ok {
 		res.VerifyStatus = "used_ok"
 	} else {

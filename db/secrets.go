@@ -161,11 +161,13 @@ type SecretInput struct {
 	SourceRef string
 }
 
-// SecretReveal 是一条明文查看审计记录。
+// SecretReveal 是一条敏感操作审计记录（action: reveal 查看明文 | use 代发请求）。
 type SecretReveal struct {
 	ID       int64     `json:"id,string"`
 	SecretID int64     `json:"secret_id,string"`
 	Label    string    `json:"label,omitempty"`
+	Action   string    `json:"action"`
+	Detail   string    `json:"detail,omitempty"`
 	Actor    string    `json:"actor"`
 	At       time.Time `json:"at"`
 }
@@ -294,10 +296,33 @@ func (d *DB) RevealSecret(ctx context.Context, key []byte, taskID, id int64, act
 	if strings.TrimSpace(actor) == "" {
 		actor = "admin"
 	}
-	if _, err := d.ExecContext(ctx, `INSERT INTO secret_reveals(secret_id, actor) VALUES($1,$2)`, id, actor); err != nil {
+	if _, err := d.ExecContext(ctx, `INSERT INTO secret_reveals(secret_id, actor, action) VALUES($1,$2,'reveal')`, id, actor); err != nil {
 		return "", err
 	}
 	return value, nil
+}
+
+// RecordSecretUse 写一条 use_secret 使用审计（action='use'）。detail 必须是脱敏摘要，
+// 调用方负责确保不含明文；actor 为空时记为 "worker"。
+func (d *DB) RecordSecretUse(ctx context.Context, taskID, id int64, actor, detail string) error {
+	if strings.TrimSpace(actor) == "" {
+		actor = "worker"
+	}
+	_, err := d.ExecContext(ctx, `INSERT INTO secret_reveals(secret_id, actor, action, detail)
+SELECT $1, $2, 'use', $3 WHERE EXISTS (SELECT 1 FROM secrets WHERE id=$1 AND task_id=$4)`,
+		id, actor, clipSecretDetail(detail, 500), taskID)
+	return err
+}
+
+func clipSecretDetail(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }
 
 // GetSecretValue 在服务端内存中解密取明文（供 use_secret 工具层代发请求，不返回给模型、不写审计）。
@@ -371,9 +396,9 @@ func (d *DB) DeleteSecret(ctx context.Context, taskID, id int64) (bool, error) {
 	return n > 0, err
 }
 
-// ListSecretReveals 返回本任务全部 secret 的查看审计（谁、何时）。
+// ListSecretReveals 返回本任务全部敏感操作审计（谁、何时、查看还是代发）。
 func (d *DB) ListSecretReveals(ctx context.Context, taskID int64) ([]SecretReveal, error) {
-	rows, err := d.QueryContext(ctx, `SELECT r.id, r.secret_id, COALESCE(s.label,''), r.actor, r.at
+	rows, err := d.QueryContext(ctx, `SELECT r.id, r.secret_id, COALESCE(s.label,''), r.action, r.detail, r.actor, r.at
 FROM secret_reveals r JOIN secrets s ON s.id=r.secret_id
 WHERE s.task_id=$1 ORDER BY r.id DESC LIMIT 500`, taskID)
 	if err != nil {
@@ -383,7 +408,7 @@ WHERE s.task_id=$1 ORDER BY r.id DESC LIMIT 500`, taskID)
 	out := []SecretReveal{}
 	for rows.Next() {
 		var r SecretReveal
-		if err := rows.Scan(&r.ID, &r.SecretID, &r.Label, &r.Actor, &r.At); err != nil {
+		if err := rows.Scan(&r.ID, &r.SecretID, &r.Label, &r.Action, &r.Detail, &r.Actor, &r.At); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

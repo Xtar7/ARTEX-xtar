@@ -197,6 +197,10 @@ func TestSecretServiceUseStrict(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.pg.DeleteTask(task.ID)
+	// use_secret 只允许请求本任务已登记资产 host：127.0.0.1 测试服务器需登记为 IP 资产。
+	if _, err := m.pg.Exec(`INSERT INTO assets(type, ip, task_ids) VALUES('ip','127.0.0.1', ARRAY[$1::bigint])`, task.ID); err != nil {
+		t.Fatal(err)
+	}
 	sec, _, err := m.pg.CreateSecret(context.Background(), key, db.SecretInput{TaskID: task.ID, Kind: "token", Label: "测试 token", Value: plain})
 	if err != nil {
 		t.Fatal(err)
@@ -241,5 +245,67 @@ func TestSecretServiceUseStrict(t *testing.T) {
 	defer m.pg.DeleteTask(other.ID)
 	if _, err := sv.Use(context.Background(), other.ID, sec.ID, agent.SecretUseRequest{URL: target.URL, Body: "{{secret}}"}); err == nil {
 		t.Fatal("cross-task use_secret should fail")
+	}
+
+	// 目标 host 不在本任务资产范围内 → 拒绝
+	scoped, err := m.pg.CreateTask("范围校验任务", "目标", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.pg.DeleteTask(scoped.ID)
+	scopedSec, _, err := m.pg.CreateSecret(context.Background(), key, db.SecretInput{TaskID: scoped.ID, Kind: "token", Value: plain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sv.Use(context.Background(), scoped.ID, scopedSec.ID, agent.SecretUseRequest{URL: target.URL, Body: "{{secret}}"}); err == nil ||
+		!strings.Contains(err.Error(), "未登记测试资产") {
+		t.Fatalf("task without assets should reject use_secret, got %v", err)
+	}
+	if _, err := m.pg.Exec(`INSERT INTO assets(type, domain, task_ids) VALUES('root_domain','example.com', ARRAY[$1::bigint])`, scoped.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sv.Use(context.Background(), scoped.ID, scopedSec.ID, agent.SecretUseRequest{URL: target.URL, Body: "{{secret}}"}); err == nil ||
+		!strings.Contains(err.Error(), "不在本任务测试资产范围内") {
+		t.Fatalf("out-of-scope host should be rejected, got %v", err)
+	}
+
+	// 使用审计：action=use，detail 为脱敏摘要，不含明文
+	revs, err := m.pg.ListSecretReveals(context.Background(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundUse := false
+	for _, rv := range revs {
+		if rv.Action == "use" {
+			foundUse = true
+			if strings.Contains(rv.Detail, plain) {
+				t.Fatalf("use audit leaked plaintext: %q", rv.Detail)
+			}
+		}
+	}
+	if !foundUse {
+		t.Fatalf("expected a use audit row, got %+v", revs)
+	}
+
+	// 不跟随重定向：凭据请求收到 302 就停，不把请求（及自定义头）带到重定向目标
+	var redirectedHits int
+	redirectTo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectedHits++
+		_, _ = w.Write([]byte("redirected"))
+	}))
+	defer redirectTo.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTo.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+	rres, err := sv.Use(context.Background(), task.ID, sec.ID, agent.SecretUseRequest{
+		URL:     redirector.URL + "/go",
+		Headers: map[string]string{"X-API-Key": "{{secret}}"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if redirectedHits != 0 || rres.Status != http.StatusFound {
+		t.Fatalf("use_secret must not follow redirects: hits=%d status=%d", redirectedHits, rres.Status)
 	}
 }
