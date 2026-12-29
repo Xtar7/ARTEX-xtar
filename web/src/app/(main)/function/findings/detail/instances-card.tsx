@@ -7,7 +7,9 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import type { Finding } from "@/lib/types";
 
@@ -71,7 +73,7 @@ export function FindingInstancesCard({
         </CardTitle>
         {finding.root_cause_sig && (
           <code
-            className="max-w-[16rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+            className="max-w-[16rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-muted-foreground text-xs"
             title={`root_cause_sig=${finding.root_cause_sig}\nnorm_path=${finding.norm_path ?? ""}`}
           >
             {finding.root_cause_sig}
@@ -90,52 +92,59 @@ export function FindingInstancesCard({
                   value={intoId}
                   onChange={(e) => setIntoId(e.target.value)}
                   placeholder="目标 finding id"
-                  className="h-7 w-36"
+                  className="h-7 w-36 text-sm"
                 />
                 <Button size="sm" variant="outline" disabled={busy} onClick={merge}>
-                  <MergeIcon /> 合并
+                  <MergeIcon data-icon="inline-start" /> 合并
                 </Button>
                 <Button size="sm" variant="outline" disabled={busy} onClick={split}>
-                  <SplitIcon /> 拆开为独立漏洞
+                  <SplitIcon data-icon="inline-start" /> 拆开为独立漏洞
                 </Button>
               </>
             )}
           </div>
         ) : null}
         {instances.length === 0 ? (
-          <p className="text-sm text-muted-foreground">暂无其他实例。同根因的新出现位置会在上报时自动追加。</p>
+          <Empty className="border-0 p-4">
+            <EmptyHeader>
+              <EmptyTitle>暂无其他实例</EmptyTitle>
+              <EmptyDescription>同根因的新出现位置会在上报时自动追加。</EmptyDescription>
+            </EmptyHeader>
+          </Empty>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="text-muted-foreground">
-                <tr className="border-b">
-                  <th className="py-1.5 pr-3 font-medium">#</th>
-                  <th className="py-1.5 pr-3 font-medium">Host</th>
-                  <th className="py-1.5 pr-3 font-medium">Endpoint</th>
-                  <th className="py-1.5 pr-3 font-medium">参数</th>
-                  <th className="py-1.5 pr-3 font-medium">说明</th>
-                  <th className="py-1.5 font-medium">时间</th>
-                </tr>
-              </thead>
-              <tbody>
+          <div className="-mx-4 overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-12 pl-4">#</TableHead>
+                  <TableHead>Host</TableHead>
+                  <TableHead>Endpoint</TableHead>
+                  <TableHead>参数</TableHead>
+                  <TableHead>说明</TableHead>
+                  <TableHead className="pr-4">时间</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
                 {instances.map((it) => (
-                  <tr key={it.id} className="border-b last:border-0">
-                    <td className="py-1.5 pr-3 font-mono text-muted-foreground">{it.id}</td>
-                    <td className="max-w-[12rem] truncate py-1.5 pr-3 font-mono" title={it.host}>
+                  <TableRow key={it.id}>
+                    <TableCell className="pl-4 font-mono text-muted-foreground text-xs">{it.id}</TableCell>
+                    <TableCell className="max-w-[12rem] truncate font-mono text-xs" title={it.host}>
                       {it.host || "—"}
-                    </td>
-                    <td className="max-w-[20rem] truncate py-1.5 pr-3 font-mono" title={it.endpoint}>
+                    </TableCell>
+                    <TableCell className="max-w-[20rem] truncate font-mono text-xs" title={it.endpoint}>
                       {it.endpoint || "—"}
-                    </td>
-                    <td className="py-1.5 pr-3 font-mono">{it.param || "—"}</td>
-                    <td className="max-w-[14rem] truncate py-1.5 pr-3" title={it.note}>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">{it.param || "—"}</TableCell>
+                    <TableCell className="max-w-[14rem] truncate text-xs" title={it.note}>
                       {it.note || "—"}
-                    </td>
-                    <td className="py-1.5 whitespace-nowrap text-muted-foreground">{fmtTime(it.created_at)}</td>
-                  </tr>
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap pr-4 text-muted-foreground text-xs">
+                      {fmtTime(it.created_at)}
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
+              </TableBody>
+            </Table>
           </div>
         )}
       </CardContent>

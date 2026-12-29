@@ -5,6 +5,17 @@ import * as React from "react";
 import { EyeIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,8 +27,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import type { SecretReveal, TaskSecret } from "@/lib/types";
 
@@ -42,6 +57,7 @@ export function SecretsTab({ taskId }: { taskId: string }) {
   const [busy, setBusy] = React.useState(false);
   const [showAudit, setShowAudit] = React.useState(false);
   const [revealed, setRevealed] = React.useState<{ label: string; value: string } | null>(null);
+  const [removeTarget, setRemoveTarget] = React.useState<TaskSecret | null>(null);
 
   const [kind, setKind] = React.useState("password");
   const [label, setLabel] = React.useState("");
@@ -103,12 +119,13 @@ export function SecretsTab({ taskId }: { taskId: string }) {
     }
   };
 
-  const remove = async (sec: TaskSecret) => {
-    if (!window.confirm(`确认删除凭据「${sec.label || sec.id}」？`)) return;
+  const remove = async () => {
+    if (!removeTarget) return;
     setBusy(true);
     try {
-      await api.deleteSecret(sec.id, taskId);
+      await api.deleteSecret(removeTarget.id, taskId);
       toast.success("已删除");
+      setRemoveTarget(null);
       await load();
     } catch (e) {
       toast.error("删除失败：" + (e as Error).message);
@@ -117,169 +134,239 @@ export function SecretsTab({ taskId }: { taskId: string }) {
     }
   };
 
+  let listContent: React.ReactNode;
+  if (loading) {
+    listContent = (
+      <div className="flex flex-col gap-2 p-4">
+        <Skeleton className="h-6 w-full" />
+        <Skeleton className="h-6 w-full" />
+        <Skeleton className="h-6 w-2/3" />
+      </div>
+    );
+  } else if (secrets.length === 0) {
+    listContent = (
+      <Empty className="border-0">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <KeyRoundIcon />
+          </EmptyMedia>
+          <EmptyTitle>暂无凭据</EmptyTitle>
+          <EmptyDescription>可手动录入，或由 worker 通过 store_secret 写入。</EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
+  } else {
+    listContent = (
+      <div className="overflow-x-auto">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-12">#</TableHead>
+              <TableHead>名称</TableHead>
+              <TableHead>类型</TableHead>
+              <TableHead>掩码</TableHead>
+              <TableHead>状态</TableHead>
+              <TableHead>来源</TableHead>
+              <TableHead>创建时间</TableHead>
+              <TableHead className="text-right">操作</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {secrets.map((s) => (
+              <TableRow key={s.id}>
+                <TableCell className="font-mono text-muted-foreground text-xs">{s.id}</TableCell>
+                <TableCell>{s.label || "—"}</TableCell>
+                <TableCell>
+                  <Badge variant="outline">{s.kind || "other"}</Badge>
+                </TableCell>
+                <TableCell className="font-mono text-xs">{s.preview || "****"}</TableCell>
+                <TableCell>{VERIFY_LABEL[s.verify_status] ?? s.verify_status}</TableCell>
+                <TableCell className="max-w-[14rem] truncate text-muted-foreground text-xs" title={s.source_ref}>
+                  {s.source_ref || "—"}
+                </TableCell>
+                <TableCell className="whitespace-nowrap text-muted-foreground text-xs">
+                  {fmtTime(s.created_at)}
+                </TableCell>
+                <TableCell className="text-right">
+                  <div className="flex items-center justify-end gap-1">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => void reveal(s)}
+                      aria-label={`查看凭据 ${s.label || s.id} 的明文`}
+                    >
+                      <EyeIcon data-icon="inline-start" /> 查看
+                    </Button>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => setRemoveTarget(s)}
+                      aria-label={`删除凭据 ${s.label || s.id}`}
+                      title="删除"
+                    >
+                      <Trash2Icon />
+                    </Button>
+                  </div>
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+    );
+  }
+
+  let auditContent: React.ReactNode = null;
+  if (showAudit) {
+    if (reveals.length === 0) {
+      auditContent = <p className="px-4 py-8 text-center text-muted-foreground text-sm">暂无明文查看记录。</p>;
+    } else {
+      auditContent = (
+        <div className="max-h-64 overflow-auto">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>时间</TableHead>
+                <TableHead>凭据</TableHead>
+                <TableHead>操作者</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {reveals.map((r) => (
+                <TableRow key={r.id}>
+                  <TableCell className="whitespace-nowrap text-muted-foreground text-xs">{fmtTime(r.at)}</TableCell>
+                  <TableCell>
+                    {r.label || "—"} <span className="font-mono text-muted-foreground text-xs">#{r.secret_id}</span>
+                  </TableCell>
+                  <TableCell>{r.actor}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      );
+    }
+  }
+
   return (
     <div className="flex flex-col gap-4">
-      <Card>
-        <CardHeader className="flex-row items-center justify-between">
-          <div>
-            <CardTitle className="flex items-center gap-1.5 text-sm">
-              <KeyRoundIcon className="size-4" /> 凭据库
-            </CardTitle>
-            <CardDescription>
-              加密存储，列表永远只显示掩码；明文只在查看时经审计接口返回。未配置 ARTEX_SECRET_KEY 时不可用。
-            </CardDescription>
-          </div>
-          <Button size="sm" variant="outline" onClick={() => void load()} disabled={busy}>
-            <RefreshCwIcon /> 刷新
-          </Button>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          {error ? (
-            <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">{error}</p>
-          ) : loading ? (
-            <p className="text-sm text-muted-foreground">加载中…</p>
-          ) : secrets.length === 0 ? (
-            <p className="text-sm text-muted-foreground">暂无凭据。可手动录入，或由 worker 通过 store_secret 写入。</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="text-muted-foreground">
-                  <tr className="border-b">
-                    <th className="py-1.5 pr-3 font-medium">#</th>
-                    <th className="py-1.5 pr-3 font-medium">名称</th>
-                    <th className="py-1.5 pr-3 font-medium">类型</th>
-                    <th className="py-1.5 pr-3 font-medium">掩码</th>
-                    <th className="py-1.5 pr-3 font-medium">状态</th>
-                    <th className="py-1.5 pr-3 font-medium">来源</th>
-                    <th className="py-1.5 pr-3 font-medium">创建时间</th>
-                    <th className="py-1.5 font-medium">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {secrets.map((s) => (
-                    <tr key={s.id} className="border-b last:border-0">
-                      <td className="py-1.5 pr-3 font-mono text-muted-foreground">{s.id}</td>
-                      <td className="py-1.5 pr-3">{s.label || "—"}</td>
-                      <td className="py-1.5 pr-3">
-                        <Badge variant="outline">{s.kind || "other"}</Badge>
-                      </td>
-                      <td className="py-1.5 pr-3 font-mono">{s.preview || "****"}</td>
-                      <td className="py-1.5 pr-3">{VERIFY_LABEL[s.verify_status] ?? s.verify_status}</td>
-                      <td className="max-w-[14rem] truncate py-1.5 pr-3 text-muted-foreground" title={s.source_ref}>
-                        {s.source_ref || "—"}
-                      </td>
-                      <td className="py-1.5 pr-3 whitespace-nowrap text-muted-foreground">{fmtTime(s.created_at)}</td>
-                      <td className="py-1.5 whitespace-nowrap">
-                        <div className="flex items-center gap-1">
-                          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void reveal(s)}>
-                            <EyeIcon /> 查看
-                          </Button>
-                          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void remove(s)}>
-                            <Trash2Icon /> 删除
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+      {error ? (
+        <Alert variant="destructive">
+          <AlertDescription>
+            加载凭据失败：{error}
+            <Button variant="outline" size="sm" onClick={() => void load()}>
+              重试
+            </Button>
+          </AlertDescription>
+        </Alert>
+      ) : null}
 
-          {/* 手动新增 */}
-          <div className="rounded-md border p-3">
-            <p className="mb-2 text-xs font-medium text-muted-foreground">手动录入</p>
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
-              <div className="flex flex-col gap-1">
-                <Label htmlFor="secret-kind" className="text-xs">
-                  类型
-                </Label>
-                <Input id="secret-kind" value={kind} onChange={(e) => setKind(e.target.value)} placeholder="password" />
-              </div>
-              <div className="flex flex-col gap-1">
-                <Label htmlFor="secret-label" className="text-xs">
-                  名称
-                </Label>
-                <Input
-                  id="secret-label"
-                  value={label}
-                  onChange={(e) => setLabel(e.target.value)}
-                  placeholder="srmwebapi 口令"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <Label htmlFor="secret-value" className="text-xs">
-                  明文
-                </Label>
-                <Input
-                  id="secret-value"
-                  type="password"
-                  autoComplete="off"
-                  value={value}
-                  onChange={(e) => setValue(e.target.value)}
-                  placeholder="仅写入后不再显示"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <Label htmlFor="secret-source" className="text-xs">
-                  来源
-                </Label>
-                <Input
-                  id="secret-source"
-                  value={sourceRef}
-                  onChange={(e) => setSourceRef(e.target.value)}
-                  placeholder="finding #12 | config 第 42 行"
-                />
-              </div>
-              <div className="flex items-end">
-                <Button size="sm" disabled={busy || !value} onClick={() => void create()}>
-                  <PlusIcon /> 写入
-                </Button>
-              </div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="flex items-center gap-2 font-medium text-sm">
+            <KeyRoundIcon className="size-4" /> 凭据库
+          </h2>
+          <p className="text-muted-foreground text-xs">
+            加密存储，列表永远只显示掩码；明文只在查看时经审计接口返回。未配置 ARTEX_SECRET_KEY 时不可用。
+          </p>
+        </div>
+        <Button size="sm" variant="outline" onClick={() => void load()} disabled={busy || loading}>
+          <RefreshCwIcon data-icon="inline-start" /> 刷新
+        </Button>
+      </div>
+
+      <Card className="overflow-hidden py-0">{listContent}</Card>
+
+      {/* 手动录入 */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-sm">手动录入</CardTitle>
+          <CardDescription>录入后仅显示掩码；明文写入即不可再读取，除非经审计查看。</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="secret-kind">类型</Label>
+              <Input
+                id="secret-kind"
+                className="h-8 text-sm"
+                value={kind}
+                onChange={(e) => setKind(e.target.value)}
+                placeholder="password"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="secret-label">名称</Label>
+              <Input
+                id="secret-label"
+                className="h-8 text-sm"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder="srmwebapi 口令"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="secret-value">明文</Label>
+              <Input
+                id="secret-value"
+                type="password"
+                autoComplete="off"
+                className="h-8 text-sm"
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+                placeholder="仅写入后不再显示"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="secret-source">来源</Label>
+              <Input
+                id="secret-source"
+                className="h-8 text-sm"
+                value={sourceRef}
+                onChange={(e) => setSourceRef(e.target.value)}
+                placeholder="finding #12 | config 第 42 行"
+              />
+            </div>
+            <div className="flex items-end">
+              <Button size="sm" className="h-8" disabled={busy || !value} onClick={() => void create()}>
+                {busy ? <Spinner data-icon="inline-start" /> : <PlusIcon data-icon="inline-start" />}
+                写入
+              </Button>
             </div>
           </div>
         </CardContent>
       </Card>
 
       {/* 审计折叠区 */}
-      <Card>
-        <CardHeader className="flex-row items-center justify-between">
+      <Card className="overflow-hidden py-0">
+        <div className="flex items-center justify-between gap-2 border-b px-4 py-3">
           <CardTitle className="text-sm">查看审计（{reveals.length}）</CardTitle>
           <Button size="sm" variant="outline" onClick={() => setShowAudit((v) => !v)}>
             {showAudit ? "收起" : "展开"}
           </Button>
-        </CardHeader>
-        {showAudit && (
-          <CardContent>
-            {reveals.length === 0 ? (
-              <p className="text-sm text-muted-foreground">暂无明文查看记录。</p>
-            ) : (
-              <div className="max-h-64 overflow-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="text-muted-foreground">
-                    <tr className="border-b">
-                      <th className="py-1.5 pr-3 font-medium">时间</th>
-                      <th className="py-1.5 pr-3 font-medium">凭据</th>
-                      <th className="py-1.5 pr-3 font-medium">操作者</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {reveals.map((r) => (
-                      <tr key={r.id} className="border-b last:border-0">
-                        <td className="py-1.5 pr-3 whitespace-nowrap text-muted-foreground">{fmtTime(r.at)}</td>
-                        <td className="py-1.5 pr-3">
-                          {r.label || "—"} <span className="font-mono text-muted-foreground">#{r.secret_id}</span>
-                        </td>
-                        <td className="py-1.5 pr-3">{r.actor}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
-        )}
+        </div>
+        {auditContent}
       </Card>
+
+      <AlertDialog open={!!removeTarget} onOpenChange={(open) => !open && setRemoveTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除凭据「{removeTarget?.label || `#${removeTarget?.id ?? ""}`}」？</AlertDialogTitle>
+            <AlertDialogDescription>
+              删除后密文与掩码一并移除，已有审计记录保留。依赖该凭据的 use_secret 调用将失败。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void remove()} disabled={busy}>
+              {busy ? <Spinner data-icon="inline-start" /> : null}
+              确认删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <Dialog open={!!revealed} onOpenChange={(open) => !open && setRevealed(null)}>
         <DialogContent>
