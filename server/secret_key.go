@@ -172,8 +172,14 @@ func (s *Server) putSecretKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if n > 0 {
-			writeErr(w, 409, fmt.Sprintf("已有 %d 条凭据，但当前没有可用的旧密钥，无法自动迁移；请先恢复原密钥或删除凭据后再重置", n))
-			return
+			// 当前没有可用旧密钥（例如刚从环境变量切到页面管理，settings 里还没存过密钥）：
+			// 若所填密钥能解开全部存量凭据就采纳（按同一密钥重加密一次），否则拒绝。
+			m, rerr := s.m.pg.RotateSecretKey(ctx, newKey, newKey)
+			if rerr != nil {
+				writeErr(w, 409, fmt.Sprintf("已有 %d 条凭据，且所填密钥无法解密其中数据，无法迁移：%s", n, rerr.Error()))
+				return
+			}
+			migrated = m
 		}
 	}
 

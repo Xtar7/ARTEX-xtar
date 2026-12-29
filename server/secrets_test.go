@@ -429,4 +429,21 @@ func TestSecretKeySettingsAPI(t *testing.T) {
 	if code != 409 {
 		t.Fatalf("env locked PUT should 409, got %d", code)
 	}
+
+	// 7) 从 env 切回页面管理：settings 里没有旧密钥但有存量凭据时，
+	//    粘贴能解开存量数据的密钥应被采纳；解不开的密钥拒绝。
+	t.Setenv("ARTEX_SECRET_KEY", "")
+	_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, db.SecretKeySettingKey)
+	code, _ = do("PUT", "/api/settings/secret-key", map[string]any{"key": key1Raw})
+	if code != 409 {
+		t.Fatalf("wrong key with existing secrets should 409, got %d", code)
+	}
+	code, out = do("PUT", "/api/settings/secret-key", map[string]any{"key": customRaw})
+	if code != 200 || out["source"] != "settings" || out["migrated"].(float64) < 1 {
+		t.Fatalf("adopt existing key: code=%d out=%v", code, out)
+	}
+	code, out = do("POST", "/api/secrets/"+strconv.FormatInt(sec.ID, 10)+"/reveal?task_id="+strconv.FormatInt(task.ID, 10), nil)
+	if code != 200 || out["value"] != plain {
+		t.Fatalf("reveal after adopt: code=%d out=%v", code, out)
+	}
 }
