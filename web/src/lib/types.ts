@@ -1650,3 +1650,27 @@ export interface InterceptExecution {
   seq: number;
   items: Activity[];
 }
+
+// 任务秘密库（docs/spec-dedupe-family-secrets.md §3）：列表永远只含掩码/元信息。
+export interface TaskSecret {
+  id: string;
+  task_id: string;
+  finding_id?: string;
+  asset_id?: string;
+  kind: string;
+  label: string;
+  value_fp: string;
+  preview: string;
+  source_ref: string;
+  verify_status: "unused" | "used_ok" | "used_failed" | string;
+  last_used_at?: string;
+  created_at: string;
+}
+
+export interface SecretReveal {
+  id: string;
+  secret_id: string;
+  label?: string;
+  actor: string;
+  at: string;
+}

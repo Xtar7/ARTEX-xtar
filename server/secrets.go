@@ -1,0 +1,390 @@
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Xtar7/ARTEX-xtar/agent"
+	"github.com/Xtar7/ARTEX-xtar/db"
+)
+
+// 秘密库 HTTP 接口与工具层实现（docs/spec-dedupe-family-secrets.md §3）。
+// 未配置 ARTEX_SECRET_KEY 时所有 /api/secrets* 接口返回 503，其余功能不受影响。
+
+const secretPlaceholder = "{{secret}}"
+
+func (s *Server) registerSecrets(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/tasks/{id}/secrets", s.listTaskSecrets)
+	mux.HandleFunc("POST /api/tasks/{id}/secrets", s.createTaskSecret)
+	mux.HandleFunc("GET /api/tasks/{id}/secrets/reveals", s.listTaskSecretReveals)
+	mux.HandleFunc("POST /api/secrets/{id}/reveal", s.revealSecret)
+	mux.HandleFunc("PATCH /api/secrets/{id}", s.patchSecret)
+	mux.HandleFunc("DELETE /api/secrets/{id}", s.deleteSecret)
+}
+
+func secretKeyOr503(w http.ResponseWriter) ([]byte, bool) {
+	key, err := db.LoadSecretKey()
+	if err != nil {
+		writeErr(w, 503, err.Error())
+		return nil, false
+	}
+	return key, true
+}
+
+func (s *Server) taskIDFromPath(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return 0, false
+	}
+	id, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "bad task id")
+		return 0, false
+	}
+	return id, true
+}
+
+// resolveSecretTask 解析 secret 归属任务：query/body 传了 task_id 时以它为准（跨任务 → 404），
+// 未传则回退 secret 自身的 task_id（管理员全局视角）。
+func (s *Server) resolveSecretTask(r *http.Request, secretID int64, hint string) (int64, bool) {
+	if raw := strings.TrimSpace(hint); raw != "" {
+		tid, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || tid <= 0 {
+			return 0, false
+		}
+		if _, err := s.m.pg.GetSecret(r.Context(), tid, secretID); err != nil {
+			return 0, false
+		}
+		return tid, true
+	}
+	tid, err := s.m.pg.GetSecretTaskID(r.Context(), secretID)
+	if err != nil {
+		return 0, false
+	}
+	return tid, true
+}
+
+func (s *Server) listTaskSecrets(w http.ResponseWriter, r *http.Request) {
+	if _, ok := secretKeyOr503(w); !ok {
+		return
+	}
+	taskID, ok := s.taskIDFromPath(w, r)
+	if !ok {
+		return
+	}
+	list, err := s.m.pg.ListSecrets(r.Context(), taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"secrets": list})
+}
+
+func (s *Server) createTaskSecret(w http.ResponseWriter, r *http.Request) {
+	key, ok := secretKeyOr503(w)
+	if !ok {
+		return
+	}
+	taskID, ok := s.taskIDFromPath(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Kind      string `json:"kind"`
+		Label     string `json:"label"`
+		Value     string `json:"value"`
+		AssetID   int64  `json:"asset_id"`
+		FindingID int64  `json:"finding_id"`
+		SourceRef string `json:"source_ref"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if body.Value == "" {
+		writeErr(w, 400, "value 不能为空")
+		return
+	}
+	sec, _, err := s.m.pg.CreateSecret(r.Context(), key, db.SecretInput{
+		TaskID: taskID, FindingID: body.FindingID, AssetID: body.AssetID,
+		Kind: body.Kind, Label: body.Label, Value: body.Value, SourceRef: body.SourceRef,
+	})
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, sec)
+}
+
+func (s *Server) listTaskSecretReveals(w http.ResponseWriter, r *http.Request) {
+	if _, ok := secretKeyOr503(w); !ok {
+		return
+	}
+	taskID, ok := s.taskIDFromPath(w, r)
+	if !ok {
+		return
+	}
+	reveals, err := s.m.pg.ListSecretReveals(r.Context(), taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"reveals": reveals})
+}
+
+func (s *Server) revealSecret(w http.ResponseWriter, r *http.Request) {
+	key, ok := secretKeyOr503(w)
+	if !ok {
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "bad secret id")
+		return
+	}
+	taskID, ok := s.resolveSecretTask(r, id, r.URL.Query().Get("task_id"))
+	if !ok {
+		writeErr(w, 404, "secret not found")
+		return
+	}
+	value, err := s.m.pg.RevealSecret(r.Context(), key, taskID, id, "admin")
+	if err != nil {
+		if errors.Is(err, db.ErrSecretNotFound) {
+			writeErr(w, 404, "secret not found")
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"value": value})
+}
+
+func (s *Server) patchSecret(w http.ResponseWriter, r *http.Request) {
+	if _, ok := secretKeyOr503(w); !ok {
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "bad secret id")
+		return
+	}
+	var body struct {
+		Label        *string `json:"label"`
+		Kind         *string `json:"kind"`
+		VerifyStatus *string `json:"verify_status"`
+		TaskID       string  `json:"task_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if body.Label == nil && body.Kind == nil && body.VerifyStatus == nil {
+		writeErr(w, 400, "nothing to update: provide label/kind/verify_status")
+		return
+	}
+	hint := r.URL.Query().Get("task_id")
+	if hint == "" {
+		hint = body.TaskID
+	}
+	taskID, ok := s.resolveSecretTask(r, id, hint)
+	if !ok {
+		writeErr(w, 404, "secret not found")
+		return
+	}
+	sec, err := s.m.pg.UpdateSecret(r.Context(), taskID, id, body.Label, body.Kind, body.VerifyStatus)
+	if err != nil {
+		if errors.Is(err, db.ErrSecretNotFound) {
+			writeErr(w, 404, "secret not found")
+			return
+		}
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, sec)
+}
+
+func (s *Server) deleteSecret(w http.ResponseWriter, r *http.Request) {
+	if _, ok := secretKeyOr503(w); !ok {
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "bad secret id")
+		return
+	}
+	taskID, ok := s.resolveSecretTask(r, id, r.URL.Query().Get("task_id"))
+	if !ok {
+		writeErr(w, 404, "secret not found")
+		return
+	}
+	deleted, err := s.m.pg.DeleteSecret(r.Context(), taskID, id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !deleted {
+		writeErr(w, 404, "secret not found")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": true, "id": id})
+}
+
+// --- agent.SecretService 实现（工具层：list_secrets / store_secret / use_secret） ---
+
+type secretService struct {
+	pg      *db.DB
+	traffic trafficProxy
+}
+
+// trafficProxy 只暴露用 secretService 需要的代理地址（*traffic.Traffic 满足）。
+type trafficProxy interface {
+	ProxyAddr() string
+}
+
+func (s *Server) secretService() *secretService {
+	var tr trafficProxy
+	if s.m.traffic != nil {
+		tr = s.m.traffic
+	}
+	return &secretService{pg: s.m.pg, traffic: tr}
+}
+
+func (sv *secretService) List(ctx context.Context, taskID int64) ([]*db.Secret, error) {
+	return sv.pg.ListSecrets(ctx, taskID)
+}
+
+func (sv *secretService) Store(ctx context.Context, taskID int64, in db.SecretInput) (*db.Secret, bool, error) {
+	key, err := db.LoadSecretKey()
+	if err != nil {
+		return nil, false, err
+	}
+	in.TaskID = taskID
+	return sv.pg.CreateSecret(ctx, key, in)
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:max]) + "…"
+}
+
+func redactToRef(s, value string, secretID int64) string {
+	if value == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, value, fmt.Sprintf("secret_ref:#%d", secretID))
+}
+
+func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req agent.SecretUseRequest) (*agent.SecretUseResult, error) {
+	key, err := db.LoadSecretKey()
+	if err != nil {
+		return nil, err
+	}
+	value, sec, err := sv.pg.GetSecretValue(ctx, key, taskID, secretID)
+	if err != nil {
+		if errors.Is(err, db.ErrSecretNotFound) {
+			return nil, fmt.Errorf("secret #%d 不存在或不属于本任务", secretID)
+		}
+		return nil, err
+	}
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	rawURL := strings.TrimSpace(req.URL)
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("url 必须是 http/https 完整地址")
+	}
+	headers := make(map[string]string, len(req.Headers))
+	substituted := false
+	for k, v := range req.Headers {
+		if strings.Contains(v, secretPlaceholder) {
+			substituted = true
+			headers[k] = strings.ReplaceAll(v, secretPlaceholder, value)
+		} else {
+			headers[k] = v
+		}
+	}
+	body := req.Body
+	if strings.Contains(body, secretPlaceholder) {
+		substituted = true
+		body = strings.ReplaceAll(body, secretPlaceholder, value)
+	}
+	if !substituted {
+		return nil, errors.New("headers 或 body 中需包含 {{secret}} 占位符（服务端会替换为明文后发出）")
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(reqCtx, method, rawURL, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		httpReq.Header.Set(k, v)
+	}
+
+	tr := &http.Transport{}
+	if sv.traffic != nil && sv.traffic.ProxyAddr() != "" {
+		if pu, perr := url.Parse(sv.traffic.ProxyAddr()); perr == nil {
+			tr.Proxy = http.ProxyURL(pu)
+			// 记录代理使用自签 CA 做 MITM；工具层代发走代理时需要跳过校验才能被捕获。
+			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
+		}
+	}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: tr}
+
+	// 回执里的请求摘要：凭据处替换为 secret_ref:#id（绝不回传明文）。
+	maskedHeaders := make(map[string]string, len(req.Headers))
+	for k, v := range req.Headers {
+		maskedHeaders[k] = truncateRunes(redactToRef(v, value, sec.ID), 300)
+	}
+	res := &agent.SecretUseResult{
+		SecretRef:          fmt.Sprintf("secret_ref:#%d", sec.ID),
+		Method:             method,
+		URL:                redactToRef(rawURL, value, sec.ID),
+		RequestHeaders:     maskedHeaders,
+		RequestBodyLen:     len(body),
+		RequestBodyPreview: truncateRunes(redactToRef(req.Body, value, sec.ID), 500),
+	}
+
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		_ = sv.pg.MarkSecretUsed(ctx, taskID, secretID, false)
+		res.VerifyStatus = "used_failed"
+		res.Error = db.RedactSecrets(err.Error(), []string{value})
+		return res, nil
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	res.Status = resp.StatusCode
+	res.ResponseContentType = resp.Header.Get("Content-Type")
+	res.ResponseLen = len(data)
+	snippet := strings.ToValidUTF8(string(data), "")
+	snippet = db.RedactSecrets(snippet, []string{value})
+	res.ResponseSnippet = truncateRunes(snippet, 2000)
+	ok := resp.StatusCode >= 200 && resp.StatusCode < 400
+	if err := sv.pg.MarkSecretUsed(ctx, taskID, secretID, ok); err != nil {
+		res.Error = "回执已生成，但更新 verify_status 失败：" + err.Error()
+	}
+	if ok {
+		res.VerifyStatus = "used_ok"
+	} else {
+		res.VerifyStatus = "used_failed"
+	}
+	return res, nil
+}

@@ -1424,3 +1424,35 @@ CREATE INDEX IF NOT EXISTS idx_finding_instances_finding ON finding_instances(fi
 -- family_key：意图所属的「漏洞族」（根因签名或 root_cause_sig 短哈希）；空 = 不参与配额（旧行为）。
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS family_key TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_exp_nodes_family ON exploration_nodes(exploration_id, family_key) WHERE kind='intent' AND family_key <> '';
+
+-- =====================================================================
+-- Q. 秘密库（docs/spec-dedupe-family-secrets.md §3.1）
+-- =====================================================================
+-- 明文只存 AES-GCM 密文（value_enc）；value_fp = hmac-sha256(key, value) 前 16 hex，
+-- 用于同任务去重；preview 为掩码（保留前缀/尾 4 位）。加密密钥来自环境变量
+-- ARTEX_SECRET_KEY（32B base64），未配置时拒绝启用秘密库（不降级存明文）。
+CREATE TABLE IF NOT EXISTS secrets (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    finding_id    BIGINT REFERENCES findings(id) ON DELETE SET NULL,
+    asset_id      BIGINT,
+    kind          TEXT NOT NULL DEFAULT '',  -- password | jwt_secret | api_key | db_dsn | token | other
+    label         TEXT NOT NULL DEFAULT '',  -- 人读名，如 "srmwebapi 口令"
+    value_enc     BYTEA NOT NULL,            -- AES-GCM 密文（nonce || ciphertext）
+    value_fp      TEXT NOT NULL,             -- hmac-sha256(key, value) 前 16 hex
+    preview       TEXT NOT NULL DEFAULT '',  -- 掩码：保留前缀/尾 4 位
+    source_ref    TEXT NOT NULL DEFAULT '',  -- "finding #12 | config 第 42 行" / traffic id
+    verify_status TEXT NOT NULL DEFAULT 'unused', -- unused | used_ok | used_failed
+    last_used_at  TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, value_fp)
+);
+CREATE INDEX IF NOT EXISTS idx_secrets_task ON secrets(task_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS secret_reveals (
+    id         BIGSERIAL PRIMARY KEY,
+    secret_id  BIGINT NOT NULL REFERENCES secrets(id) ON DELETE CASCADE,
+    actor      TEXT NOT NULL DEFAULT 'admin',
+    at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_secret_reveals_secret ON secret_reveals(secret_id, id DESC);

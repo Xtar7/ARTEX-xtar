@@ -72,6 +72,7 @@ import type {
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  SecretReveal,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -92,6 +93,7 @@ import type {
   TaskNode,
   TaskRunWindow,
   TaskScopeRow,
+  TaskSecret,
   TaskTemplate,
   TokenTotal,
   TokenUsage,
@@ -690,6 +692,28 @@ export const api = {
   mergeFinding: (id: string, intoFindingId: string) =>
     post<Finding>(`/exploration/findings/${encodeURIComponent(id)}/merge`, { into_finding_id: intoFindingId }),
   splitFinding: (id: string) => post<Finding>(`/exploration/findings/${encodeURIComponent(id)}/split`, {}),
+  // 任务秘密库（§3）：列表只含掩码；reveal 是唯一明文出口（写审计）。
+  taskSecrets: (taskId: string) =>
+    get<{ secrets: TaskSecret[] }>(`/tasks/${encodeURIComponent(taskId)}/secrets`).then((r) => arr(r.secrets)),
+  createTaskSecret: (
+    taskId: string,
+    body: { kind?: string; label?: string; value: string; asset_id?: number; finding_id?: number; source_ref?: string },
+  ) => post<TaskSecret>(`/tasks/${encodeURIComponent(taskId)}/secrets`, body),
+  revealSecret: (id: string, taskId?: string) =>
+    post<{ value: string }>(
+      `/secrets/${encodeURIComponent(id)}/reveal${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`,
+      {},
+    ),
+  updateSecret: (id: string, body: { label?: string; kind?: string; verify_status?: string; task_id?: string }) =>
+    patch<TaskSecret>(`/secrets/${encodeURIComponent(id)}`, body),
+  deleteSecret: (id: string, taskId?: string) =>
+    del<{ deleted: boolean; id: number }>(
+      `/secrets/${encodeURIComponent(id)}${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`,
+    ),
+  taskSecretReveals: (taskId: string) =>
+    get<{ reveals: SecretReveal[] }>(`/tasks/${encodeURIComponent(taskId)}/secrets/reveals`).then((r) =>
+      arr(r.reveals),
+    ),
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),
