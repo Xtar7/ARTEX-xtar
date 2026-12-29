@@ -10,7 +10,7 @@
 
 - **Finding 服务端查重与同族实例**：`report_finding` 新增 `root_cause` / `endpoint` / `param` / `force_new`，服务端按根因签名指纹查重；命中同任务同族 finding 时不新建、只追加 `finding_instances` 并返回 `duplicate=true`。新增 `append_finding_instance` 工具、finding 实例/合并/拆分接口与前端「同族实例」卡片；发现页支持按 `sig` 筛选并显示同族实例/重复候选徽标。
 - **漏洞族软配额**：`add_intent` 支持 `family_key` 与 `override_reason`，同族 active 意图超限时拒绝并可带理由放行；配额与并发锁（advisory lock）保证并发下不超额；`graph_overview.family_stats` 与任务总览「漏洞族」卡片展示每族统计与冻结提示；系统设置新增配额配置。
-- **凭据库（secrets）**：AES-256-GCM 加密存储（`ARTEX_SECRET_KEY`）、掩码列表、`reveal` 与 `use_secret` 使用审计；worker 新增 `list_secrets` / `store_secret` / `use_secret` 工具，`use_secret` 由服务端代发请求（`{{secret}}` 占位），只返回脱敏回执，并限制目标 host 必须是本任务已登记资产、禁止跟随重定向；`store_secret` 入参在 activity 中脱敏。任务详情新增「凭据」Tab。
+- **凭据库（secrets）**：AES-256-GCM 加密存储（密钥在系统设置页管理）、掩码列表、`reveal` 与 `use_secret` 使用审计；worker 新增 `list_secrets` / `store_secret` / `use_secret` 工具，`use_secret` 由服务端代发请求（`{{secret}}` 占位），只返回脱敏回执，并限制目标 host 必须是本任务已登记资产、禁止跟随重定向；`store_secret` 入参在 activity 中脱敏。任务详情新增「凭据」Tab。
 
 #### 优化
 

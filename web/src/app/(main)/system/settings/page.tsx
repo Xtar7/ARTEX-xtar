@@ -97,7 +97,7 @@ export default function SystemSettingsPage() {
   const [familyMaxOpen, setFamilyMaxOpen] = React.useState("1");
   const [familyMaxFindings, setFamilyMaxFindings] = React.useState("1");
   const [savingFamilyQuota, setSavingFamilyQuota] = React.useState(false);
-  // 凭据库密钥（系统设置页管理；env ARTEX_SECRET_KEY 存在时只读）。
+  // 凭据库密钥（仅系统设置页管理，存数据库 settings.secret_key）。
   const [secretKey, setSecretKey] = React.useState<SecretKeyStatus | null>(null);
   const [secretKeyInput, setSecretKeyInput] = React.useState("");
   const [showSecretKey, setShowSecretKey] = React.useState(false);
