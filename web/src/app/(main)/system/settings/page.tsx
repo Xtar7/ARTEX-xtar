@@ -28,7 +28,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -859,32 +858,37 @@ export default function SystemSettingsPage() {
             <CardDescription>
               用于加密任务凭据库（secrets）。未配置时「凭据」Tab 与 list_secrets / store_secret / use_secret
               均不可用。更换密钥会自动用旧密钥解密、新密钥重新加密已有凭据（当前共 {secretKey?.secret_count ?? 0}{" "}
-              条），但密钥丢失后旧密文无法恢复，
-              <b>请复制并妥善备份</b>。环境变量 ARTEX_SECRET_KEY 优先级更高，设置后本页只读。
+              条），但密钥丢失后旧密文无法恢复，<b>请复制并妥善备份</b>。环境变量 ARTEX_SECRET_KEY
+              优先级更高，设置后本页只读。
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-4">
-              <Label className="text-sm font-normal text-muted-foreground">当前状态</Label>
-              <Badge variant={secretKey?.configured ? "secondary" : "outline"}>{secretKeyStatusLabel(secretKey)}</Badge>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
+          <CardContent className="flex flex-col gap-2">
+            <Label htmlFor="secret-key" className="text-sm font-normal text-muted-foreground">
+              凭据库密钥
+              {secretKey?.configured ? (
+                <span className="ml-2 text-xs text-emerald-500">{secretKeyStatusLabel(secretKey)}</span>
+              ) : (
+                <span className="ml-2 text-xs text-amber-500">未配置</span>
+              )}
+            </Label>
+            <div className="flex items-center gap-2">
               <Input
                 id="secret-key"
                 type={showSecretKey ? "text" : "password"}
                 autoComplete="off"
                 spellCheck={false}
-                className="min-w-64 flex-1 font-mono text-xs"
+                className="font-mono text-xs"
                 placeholder={
                   secretKey?.source === "env"
                     ? "由环境变量 ARTEX_SECRET_KEY 提供"
-                    : "32 字节 base64 或 64 位 hex；可粘贴自定义密钥或点击随机生成"
+                    : "32 字节 base64 或 64 位 hex；粘贴自定义密钥，或点下方随机生成"
                 }
                 value={secretKeyInput}
                 disabled={!secretKey?.editable || savingSecretKey}
                 onChange={(e) => setSecretKeyInput(e.target.value)}
               />
               <Button
+                type="button"
                 variant="outline"
                 size="icon"
                 title={showSecretKey ? "隐藏密钥" : "显示密钥"}
@@ -893,21 +897,43 @@ export default function SystemSettingsPage() {
               >
                 {showSecretKey ? <EyeOffIcon className="size-4" /> : <EyeIcon className="size-4" />}
               </Button>
-              <Button variant="outline" onClick={() => void copySecretKey()} disabled={!secretKey?.key}>
-                <CopyIcon className="size-4" />
-                复制
+              <Button
+                type="button"
+                onClick={saveCustomSecretKey}
+                disabled={
+                  !loaded ||
+                  savingSecretKey ||
+                  !secretKey?.editable ||
+                  secretKeyInput.trim() === "" ||
+                  secretKeyInput.trim() === (secretKey?.key || "")
+                }
+              >
+                保存
               </Button>
             </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setResetKeyOpen(true)}
+                disabled={!loaded || savingSecretKey || !secretKey?.editable}
+              >
+                <RefreshCwIcon className="size-4" />
+                随机生成并重置
+              </Button>
+              <Button type="button" variant="ghost" onClick={() => void copySecretKey()} disabled={!secretKey?.key}>
+                <CopyIcon className="size-4" />
+                复制密钥
+              </Button>
+              {secretKey?.preview && (
+                <span className="text-muted-foreground ml-auto font-mono text-xs">{secretKey.preview}</span>
+              )}
+            </div>
             {secretKey?.editable ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <Button onClick={saveCustomSecretKey} disabled={!loaded || savingSecretKey || !secretKey?.editable}>
-                  保存自定义密钥
-                </Button>
-                <Button variant="outline" onClick={() => setResetKeyOpen(true)} disabled={!loaded || savingSecretKey}>
-                  <RefreshCwIcon className="size-4" />
-                  随机生成并重置
-                </Button>
-              </div>
+              <p className="text-muted-foreground text-xs leading-relaxed">
+                自定义密钥须为 32 字节 base64 或 64 位
+                hex；点「随机生成并重置」会生成新的随机密钥，并自动用新密钥重新加密已有凭据。
+              </p>
             ) : (
               <p className="text-muted-foreground text-xs leading-relaxed">
                 当前由环境变量 ARTEX_SECRET_KEY 提供，页面不可修改；如需在页面管理，请移除该环境变量并重启服务。
