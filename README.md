@@ -269,7 +269,11 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 **并发**：每个任务的 work agent 数在「系统设置」里配置（默认 3）。
 
-**凭据库**：`export ARTEX_SECRET_KEY=$(openssl rand -base64 32)`（32 字节 base64 或 64 位 hex）。未配置时凭据相关接口返回 503，其余功能不受影响；密钥用于加密 `secrets` 表，变更后旧密文将无法解密，请妥善备份。
+**凭据库**：生成并配置 `ARTEX_SECRET_KEY`（32 字节 base64 或 64 位 hex）。未配置时凭据相关接口返回 503，其余功能不受影响；密钥用于加密 `secrets` 表，变更后旧密文将无法解密，请妥善备份。
+
+- Docker Compose：写入项目根目录 `.env`（`ARTEX_SECRET_KEY=$(openssl rand -base64 32)`），`docker-compose.yml` 已透传到容器，改完 `docker compose up -d` 重建生效。
+- 直接运行二进制：启动前 `export ARTEX_SECRET_KEY=...`（Windows CMD 用 `set ARTEX_SECRET_KEY=...`，PowerShell 用 `$env:ARTEX_SECRET_KEY="..."`，需长期生效可用 `setx` 后重开终端）。
+- 验证：`docker compose exec artex printenv ARTEX_SECRET_KEY` 或重启后在「凭据」Tab 不再报“未配置”。
 
 **常用参数**：`./start.sh -addr :8787 -proxy :8788`（`-addr` 前端+API，`-proxy` 流量录制代理）。启动脚本会把参数原样透传给 `artex`。
 
