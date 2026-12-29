@@ -1391,3 +1391,29 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
     ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
+
+-- =====================================================================
+-- O. Finding 查重指纹与实例（docs/spec-dedupe-family-secrets.md §1.1）
+-- =====================================================================
+-- root_cause_sig：查重指纹（sha1(vulnclass|normPath|param|kindTag)）；为空表示未参与查重（旧数据/无路由）。
+-- norm_path：归一化后的路由（去 host/区域前缀、/p/v5→/v5、路径参数→{id}）。
+-- dup_of/dup_state：人工合并/拆分标记（'' | candidate | merged）；不做自动合并。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS root_cause_sig TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS norm_path      TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS dup_of         BIGINT REFERENCES findings(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS dup_state      TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_findings_task_sig ON findings(task_id, root_cause_sig) WHERE root_cause_sig <> '';
+
+-- 实例 ≠ 证据：实例只记录「同根因的另一个出现位置」，证据仍走 finding_traffic_bindings / finding_retests。
+CREATE TABLE IF NOT EXISTS finding_instances (
+    id          BIGSERIAL PRIMARY KEY,
+    finding_id  BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id    BIGINT,
+    host        TEXT NOT NULL DEFAULT '',
+    endpoint    TEXT NOT NULL DEFAULT '',   -- method + 完整路径
+    param       TEXT NOT NULL DEFAULT '',
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_instances_finding ON finding_instances(finding_id);

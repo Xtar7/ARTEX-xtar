@@ -28,6 +28,7 @@ import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus, Severity } from "@/lib/types";
 
 import { FindingLineageView } from "./lineage";
+import { FindingInstancesCard } from "./instances-card";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
 const FINDING_STATUSES: FindingStatus[] = [
@@ -186,6 +187,7 @@ function FindingDetailInner() {
                   />
                 </CardContent>
               </Card>
+              <FindingInstancesCard finding={finding} readOnly={finding.inherited} onChanged={load} />
               <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
               <Card>
                 <CardHeader className="flex-row items-center justify-between">
@@ -337,6 +339,18 @@ function FindingDetailInner() {
                     <span className="text-muted-foreground">—（任务已删除）</span>
                   )}
                 </FieldRow>
+
+                {/* 根因签名 */}
+                {finding.root_cause_sig && (
+                  <FieldRow label="根因签名">
+                    <code
+                      className="max-w-[16rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
+                      title={`${finding.root_cause_sig}\n${finding.norm_path ?? ""}`}
+                    >
+                      {finding.root_cause_sig.slice(0, 12)}
+                    </code>
+                  </FieldRow>
+                )}
 
                 {/* 发现时间 */}
                 <FieldRow label="发现时间">

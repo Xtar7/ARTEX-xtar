@@ -68,6 +68,9 @@ type Node struct {
 	FindingID     int64           `json:"finding_id,omitempty"` // populated by finding-aware reads; never inferred from ID
 	FindingNodeID int64           `json:"finding_node_id,omitempty"`
 	TrafficCount  int             `json:"traffic_count,omitempty"`
+	RootCauseSig  string          `json:"root_cause_sig,omitempty"`
+	DupState      string          `json:"dup_state,omitempty"`
+	InstancesCount int            `json:"instances_count,omitempty"`
 	ID            int64           `json:"id"`
 	Kind          string          `json:"kind"`
 	Payload       json.RawMessage `json:"payload"`

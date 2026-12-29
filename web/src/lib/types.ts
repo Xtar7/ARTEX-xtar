@@ -508,11 +508,31 @@ export interface FindingAsset {
   label: string;
 }
 
+// 同根因的另一个出现位置（实例 ≠ 证据）。
+export interface FindingInstance {
+  id: string;
+  finding_id: string;
+  task_id: string;
+  asset_id?: string;
+  host: string;
+  endpoint: string;
+  param: string;
+  note: string;
+  created_at: string;
+}
+
 export interface Finding {
   traffic_count?: number;
   evidence_version?: number;
   report_evidence_version?: number;
   report_stale?: boolean;
+  // 查重指纹 / 人工合并状态 / 同族实例
+  root_cause_sig?: string;
+  norm_path?: string;
+  dup_of?: string;
+  dup_state?: "" | "candidate" | "merged";
+  instances_count?: number;
+  instances?: FindingInstance[];
   id: string;
   finding_id?: string; // 独立 findings 表的行 id,状态更新的句柄(任务内旧节点可能缺失)
   vulnclass: string;

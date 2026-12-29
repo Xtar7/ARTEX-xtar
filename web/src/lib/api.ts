@@ -38,6 +38,7 @@ import type {
   Finding,
   FindingAssetTree,
   FindingDeepenResponse,
+  FindingInstance,
   FindingGroupsPage,
   FindingQuery,
   FindingRetest,
@@ -677,6 +678,18 @@ export const api = {
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
+  // 同族实例 / 人工合并 / 拆分（docs/spec-dedupe-family-secrets.md §1.5）
+  findingInstances: (id: string) =>
+    get<{ instances: FindingInstance[] }>(`/exploration/findings/${encodeURIComponent(id)}/instances`).then((r) =>
+      arr(r.instances),
+    ),
+  appendFindingInstance: (
+    id: string,
+    body: { host?: string; endpoint?: string; param?: string; asset_id?: number; note?: string },
+  ) => post<FindingInstance>(`/exploration/findings/${encodeURIComponent(id)}/instances`, body),
+  mergeFinding: (id: string, intoFindingId: string) =>
+    post<Finding>(`/exploration/findings/${encodeURIComponent(id)}/merge`, { into_finding_id: intoFindingId }),
+  splitFinding: (id: string) => post<Finding>(`/exploration/findings/${encodeURIComponent(id)}/split`, {}),
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),

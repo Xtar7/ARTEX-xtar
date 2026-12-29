@@ -329,12 +329,27 @@ type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	AssetIDs                                             []int64
+	// 查重可选字段（docs/spec-dedupe-family-secrets.md §1.2/§1.3）：全部可选，旧调用不受影响。
+	RootCause string // 根因标签（如 xxe-config-read / captcha-replay）；缺省用 vulnclass
+	Endpoint  string // method + 完整路径/URL；缺省从 Evidence/Summary 提取路由
+	Param     string // 参数名
+	ForceNew  bool   // true = 跳过查重，强制新建 finding
 }
 
 type RecordedFinding struct {
 	FindingID int64           `json:"finding_id,string"`
 	NodeID    int64           `json:"finding_node_id,string"`
 	Traffic   *FindingTraffic `json:"traffic"`
+	// 查重结果（§1.3）：命中同族时不新建 finding，FindingID/NodeID 指向已有 finding，
+	// ExistingFindingID/Duplicate/InstanceID/Hint 给出明确指引。
+	ExistingFindingID int64  `json:"existing_finding_id,string,omitempty"`
+	Duplicate         bool   `json:"duplicate,omitempty"`
+	InstanceID        int64  `json:"instance_id,string,omitempty"`
+	DupOf             int64  `json:"dup_of,string,omitempty"`
+	DupState          string `json:"dup_state,omitempty"`
+	Hint              string `json:"hint,omitempty"`
+	RootCauseSig      string `json:"root_cause_sig,omitempty"`
+	NormPath          string `json:"norm_path,omitempty"`
 }
 
 // ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
@@ -361,8 +376,51 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
+
+	sig, normPath := NormalizeFindingSig(in)
+	// 查重（§1.3）：同任务、同指纹、未合并、非误报/忽略的最新一条 → 判为同族重复。
+	// 命中时不新建 findings 行，只追加实例（证据仍按原通道绑定到已有 finding）。
+	if sig != "" && !in.ForceNew && in.TaskID > 0 {
+		var existingID, existingNodeID int64
+		err := tx.QueryRow(`SELECT id, COALESCE(node_id,0) FROM findings
+WHERE task_id=$1 AND root_cause_sig=$2 AND COALESCE(dup_state,'') <> 'merged'
+  AND status NOT IN ('false_positive','ignored')
+ORDER BY id DESC LIMIT 1`, in.TaskID, sig).Scan(&existingID, &existingNodeID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil {
+			instanceID, err := insertFindingInstanceTx(tx, existingID, in.TaskID, firstAssetID(in.AssetIDs),
+				extractHostFromEndpoint(in.Endpoint), instanceEndpoint(in.Endpoint, normPath), strings.TrimSpace(in.Param), "duplicate report")
+			if err != nil {
+				return nil, err
+			}
+			if err := AddFindingTrafficTx(tx, existingID, prepared); err != nil {
+				return nil, err
+			}
+			traffic, err := FindingTrafficTx(tx, existingID)
+			if err != nil {
+				return nil, err
+			}
+			hint := fmt.Sprintf("同族已有 finding #%d，本次实例已记录；不要重新 report，把新实例证据用 record_fact 写回并标「同族于 %d」。", existingID, existingID)
+			return &RecordedFinding{
+				FindingID:         existingID,
+				NodeID:            existingNodeID,
+				Traffic:           traffic,
+				ExistingFindingID: existingID,
+				Duplicate:         true,
+				InstanceID:        instanceID,
+				DupOf:             existingID,
+				DupState:          "candidate",
+				Hint:              hint,
+				RootCauseSig:      sig,
+				NormPath:          normPath,
+			}, nil
+		}
+	}
+
 	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
-	out := &RecordedFinding{}
+	out := &RecordedFinding{RootCauseSig: sig, NormPath: normPath}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
 		return nil, err
@@ -382,8 +440,8 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,root_cause_sig,norm_path)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), sig, normPath).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」
@@ -402,7 +460,13 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeI
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
 		return nil, err
 	}
-	var err error
+	// 首条实例（主实例）。无任务的独立 finding 不写实例（task_id 外键）。
+	primaryInstanceID, err := insertFindingInstanceTx(tx, out.FindingID, in.TaskID, firstAssetID(in.AssetIDs),
+		extractHostFromEndpoint(in.Endpoint), instanceEndpoint(in.Endpoint, normPath), strings.TrimSpace(in.Param), "primary")
+	if err != nil {
+		return nil, err
+	}
+	out.InstanceID = primaryInstanceID
 	out.Traffic, err = FindingTrafficTx(tx, out.FindingID)
 	return out, err
 }
@@ -436,19 +500,25 @@ func (s *ExplorationStore) PopulateFindingTrafficIDs(nodes []*Node) error {
 	if len(args) == 0 {
 		return nil
 	}
-	rows, err := s.db.Query(`SELECT f.id,f.node_id,(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id) FROM findings f WHERE f.node_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	rows, err := s.db.Query(`SELECT f.id,f.node_id,
+ (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
+ COALESCE(f.root_cause_sig,''), COALESCE(f.dup_state,''),
+ (SELECT count(*) FROM finding_instances i WHERE i.finding_id=f.id)
+ FROM findings f WHERE f.node_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var findingID, nodeID int64
-		var count int
-		if err := rows.Scan(&findingID, &nodeID, &count); err != nil {
+		var count, instances int
+		var sig, dupState string
+		if err := rows.Scan(&findingID, &nodeID, &count, &sig, &dupState, &instances); err != nil {
 			return err
 		}
 		n := byID[nodeID]
 		n.FindingID, n.FindingNodeID, n.TrafficCount = findingID, nodeID, count
+		n.RootCauseSig, n.DupState, n.InstancesCount = sig, dupState, instances
 	}
 	return rows.Err()
 }

@@ -326,6 +326,13 @@ type FindingDTO struct {
 	ReportEvidenceVersion int64                      `json:"report_evidence_version"`
 	ReportStale           bool                       `json:"report_stale"`
 	TrafficBindings       []db.FindingTrafficBinding `json:"traffic_bindings,omitempty"`
+	// 查重/实例（docs/spec-dedupe-family-secrets.md §1.5）
+	RootCauseSig   string                `json:"root_cause_sig,omitempty"`
+	NormPath       string                `json:"norm_path,omitempty"`
+	DupOf          string                `json:"dup_of,omitempty"`
+	DupState       string                `json:"dup_state,omitempty"`
+	InstancesCount int                   `json:"instances_count,omitempty"`
+	Instances      []db.FindingInstance  `json:"instances,omitempty"`
 
 	ID        string `json:"id"`
 	FindingID string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
@@ -476,6 +483,10 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		TS:        rfc3339(f.CreatedAt),
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
+	d.RootCauseSig, d.NormPath, d.DupState, d.InstancesCount = f.RootCauseSig, f.NormPath, f.DupState, f.InstancesCount
+	if f.DupOf != nil {
+		d.DupOf = i64s(*f.DupOf)
+	}
 	if f.TaskID != nil {
 		d.TaskID = i64s(*f.TaskID)
 		d.TaskDescription = f.TaskDescription

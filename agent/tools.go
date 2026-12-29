@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -916,6 +917,13 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 				m := compactFinding(n)
 				if n.FindingID > 0 {
 					m["finding_id"], m["finding_node_id"], m["traffic_count"] = n.FindingID, n.ID, n.TrafficCount
+					m["instances_count"] = n.InstancesCount
+					if n.RootCauseSig != "" {
+						m["root_cause_sig"] = n.RootCauseSig
+					}
+					if n.DupState != "" {
+						m["dup_state"] = n.DupState
+					}
 				}
 				if n.Inherited {
 					m["task_id"] = n.SourceTaskID
@@ -1217,10 +1225,14 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。可选传 root_cause / endpoint / param 用于服务端同族查重：命中同族时不新建 finding（返回 duplicate=true），只追加实例。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
+		"root_cause":       str("可选：根因标签（如 xxe-config-read / captcha-replay / idor-attachment），用于同族查重；缺省用 vulnclass"),
+		"endpoint":         str("可选：method + 完整路径或 URL（如 GET https://api.example.com/v5/user/pwd/findByEmail）；缺省从 evidence/summary 提取路由"),
+		"param":            str("可选：参数名（查重维度之一）"),
+		"force_new":        map[string]any{"type": "boolean", "description": "可选：true 跳过查重强制新建（仅确认是独立漏洞时用）"},
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
@@ -1231,6 +1243,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
+			RootCause                                    string            `json:"root_cause"`
+			Endpoint                                     string            `json:"endpoint"`
+			Param                                        string            `json:"param"`
+			ForceNew                                     bool              `json:"force_new"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1253,7 +1269,8 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs),
+			RootCause: a.RootCause, Endpoint: a.Endpoint, Param: a.Param, ForceNew: a.ForceNew}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1264,6 +1281,21 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		if recorded.Traffic == nil {
+			recorded.Traffic = &db.FindingTraffic{FindingID: recorded.FindingID, Bindings: []db.FindingTrafficBinding{}}
+		}
+		duplicate := recorded.Duplicate
+		if duplicate {
+			// 同族重复：不新建 finding、不唤醒 planner、不计入新漏洞数；返回明确指令。
+			result := struct {
+				*db.RecordedFinding
+				EvidenceStatus string `json:"evidence_status"`
+				EvidenceNote   string `json:"evidence_note,omitempty"`
+				Instruction    string `json:"instruction,omitempty"`
+			}{RecordedFinding: recorded, EvidenceStatus: "duplicate", EvidenceNote: recorded.Hint, Instruction: recorded.Hint}
+			raw, _ := json.Marshal(result)
+			return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
 		}
 		if t.notifyFinding != nil {
 			iid := input.IntentID
@@ -1295,6 +1327,48 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		raw, _ := json.Marshal(result)
 		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
 	})
+}
+
+// appendFindingInstance 给本任务已有 finding 追加同族实例（不新建 finding）。
+func (t *ToolSet) appendFindingInstance() actool.CoreTool {
+	return t.writeExpTool("append_finding_instance", "给本任务已有 finding 追加一条同族实例（只记录 host/endpoint/param/note，不新建 finding；证据仍用 record_fact 写回并标「同族于 <id>」）。只允许本任务内的 finding。",
+		obj(map[string]any{
+			"finding_id": idp("已有 finding 的 finding_id（report_finding 返回的 finding_id，不是探索节点 id）"),
+			"host":       str("实例所在主机/域名（可选）"),
+			"endpoint":   str("method + 完整路径或 URL（如 GET /v5/user/pwd/findByEmail）"),
+			"param":      str("涉及参数（可选）"),
+			"asset_id":   idp("关联资产 id（可选；会自动并入 finding 的受影响资产）"),
+			"note":       str("实例说明（可选，例如区域/网关/版本差异）"),
+		}, "finding_id"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				FindingID json.RawMessage `json:"finding_id"`
+				Host      string          `json:"host"`
+				Endpoint  string          `json:"endpoint"`
+				Param     string          `json:"param"`
+				AssetID   json.RawMessage `json:"asset_id"`
+				Note      string          `json:"note"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			fid := pid(a.FindingID)
+			if fid <= 0 {
+				return actool.Errorf("finding_id 必填"), nil
+			}
+			taskID := t.taskID
+			if taskID <= 0 {
+				taskID, _ = t.ts.TaskID()
+			}
+			inst, err := t.ts.AppendFindingInstance(ctx, taskID, fid, a.Host, a.Endpoint, a.Param, pid(a.AssetID), a.Note)
+			if err != nil {
+				if errors.Is(err, db.ErrFindingNotFound) {
+					return actool.Errorf(fmt.Sprintf("finding #%d 不存在或不属于本任务", fid)), nil
+				}
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(map[string]any{"instance_id": inst.ID, "finding_id": inst.FindingID, "host": inst.Host, "endpoint": inst.Endpoint, "param": inst.Param})
+		})
 }
 
 // recordFact writes a general exploration RESULT/conclusion (not a vuln, not a
@@ -2032,13 +2106,13 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 // PlannerTools is the read + intent-generation + goal-judgement tool set.
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.graphOverview(), 		t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
-		t.addFinding(),
+		t.addFinding(), t.appendFindingInstance(),
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。
 		t.listCompanies(),
 		// list_assets：规划时按 DSL 检索全资产库（配合 list_untested_assets 的"范围内未测"视角，

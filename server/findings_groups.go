@@ -36,6 +36,7 @@ func findingFilterFromQuery(q url.Values) db.FindingFilter {
 		TaskID:     normFilter(q.Get("task_id")),
 		Query:      q.Get("q"),
 		Sort:       q.Get("sort"),
+		Sig:        strings.TrimSpace(q.Get("sig")),
 		AssetScope: strings.TrimSpace(q.Get("asset_scope")),
 	}
 }
