@@ -1005,6 +1005,18 @@ export interface Settings {
   family_quota?: FamilyQuotaConfig;
 }
 
+// 凭据库密钥状态（系统设置页，GET/PUT /api/settings/secret-key）。
+// source：env=环境变量提供（页面只读）；settings=系统设置保存；""=未配置。
+export interface SecretKeyStatus {
+  configured: boolean;
+  source: "env" | "settings" | "";
+  editable: boolean;
+  key: string; // 仅 source=settings 时返回完整密钥（供备份/复制）
+  preview: string;
+  secret_count: number;
+  migrated?: number;
+}
+
 // ---- 漏洞 IM 推送 ----
 
 // NotificationFilter 是渠道的过滤条件，字段全部可选，缺省即不过滤。

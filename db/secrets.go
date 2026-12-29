@@ -22,15 +22,19 @@ import (
 //   - value_fp = hmac-sha256(key, value) 前 16 hex，用于同任务去重；
 //   - 列表永远只返回掩码/指纹/元信息；明文唯一出口是 RevealSecret（写 secret_reveals 审计）。
 var (
-	ErrSecretKeyMissing = errors.New("秘密库未启用：未配置 ARTEX_SECRET_KEY（32 字节 base64）")
+	ErrSecretKeyMissing = errors.New("秘密库未启用：未配置密钥（请在「系统设置 → 凭据库密钥」生成，或设置环境变量 ARTEX_SECRET_KEY）")
 	ErrSecretKeyBad     = errors.New("ARTEX_SECRET_KEY 格式错误：需为 32 字节的 base64（或 64 位 hex）")
 	ErrSecretNotFound   = errors.New("secret not found")
 	ErrSecretDecrypt    = errors.New("secret 密文校验失败（密钥不匹配或数据被篡改）")
 )
 
-// LoadSecretKey 从环境变量 ARTEX_SECRET_KEY 解析 32 字节密钥。
-func LoadSecretKey() ([]byte, error) {
-	raw := strings.TrimSpace(os.Getenv("ARTEX_SECRET_KEY"))
+// SecretKeySettingKey 是 settings 表里保存凭据库密钥（标准 base64）的键。
+// 环境变量 ARTEX_SECRET_KEY 存在时优先于它（见 ResolveSecretKey）。
+const SecretKeySettingKey = "secret_key"
+
+// ParseSecretKey 解析密钥字符串：32 字节 base64（标准或无填充）或 64 位 hex。
+func ParseSecretKey(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, ErrSecretKeyMissing
 	}
@@ -46,6 +50,104 @@ func LoadSecretKey() ([]byte, error) {
 		}
 	}
 	return nil, ErrSecretKeyBad
+}
+
+// LoadSecretKey 从环境变量 ARTEX_SECRET_KEY 解析 32 字节密钥。
+func LoadSecretKey() ([]byte, error) {
+	raw := strings.TrimSpace(os.Getenv("ARTEX_SECRET_KEY"))
+	if raw == "" {
+		return nil, ErrSecretKeyMissing
+	}
+	return ParseSecretKey(raw)
+}
+
+// ResolveSecretKey 解析当前生效的凭据库密钥：环境变量 ARTEX_SECRET_KEY 优先，
+// 其次 settings 表的 secret_key（系统设置页维护）。source 为 "env" / "settings" / ""。
+func (d *DB) ResolveSecretKey() (key []byte, source string, err error) {
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_SECRET_KEY")); raw != "" {
+		k, perr := ParseSecretKey(raw)
+		if perr != nil {
+			return nil, "env", perr
+		}
+		return k, "env", nil
+	}
+	raw, ok, gerr := d.GetSetting(SecretKeySettingKey)
+	if gerr != nil {
+		return nil, "", gerr
+	}
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, "", ErrSecretKeyMissing
+	}
+	k, perr := ParseSecretKey(raw)
+	if perr != nil {
+		return nil, "settings", perr
+	}
+	return k, "settings", nil
+}
+
+// CountSecrets 返回全部任务的凭据总数（密钥轮换前判断与设置页展示用）。
+func (d *DB) CountSecrets(ctx context.Context) (int, error) {
+	var n int
+	err := d.QueryRowContext(ctx, `SELECT count(*) FROM secrets`).Scan(&n)
+	return n, err
+}
+
+// RotateSecretKey 用新密钥重新加密全部凭据并重算 HMAC 指纹（同事务）。
+// 任一记录无法用旧密钥解密则整体回滚；已有凭据但 oldKey 为空/长度不对时返回 ErrSecretKeyMissing。
+func (d *DB) RotateSecretKey(ctx context.Context, oldKey, newKey []byte) (int, error) {
+	if len(newKey) != 32 {
+		return 0, ErrSecretKeyBad
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id, value_enc FROM secrets ORDER BY id FOR UPDATE`)
+	if err != nil {
+		return 0, err
+	}
+	type rec struct {
+		id  int64
+		enc []byte
+	}
+	var recs []rec
+	for rows.Next() {
+		var r rec
+		if err := rows.Scan(&r.id, &r.enc); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		recs = append(recs, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+
+	if len(recs) > 0 && len(oldKey) != 32 {
+		return 0, ErrSecretKeyMissing
+	}
+	for _, r := range recs {
+		plain, derr := DecryptSecret(oldKey, r.enc)
+		if derr != nil {
+			return 0, fmt.Errorf("secret #%d 无法用旧密钥解密：%w", r.id, derr)
+		}
+		enc, eerr := EncryptSecret(newKey, plain)
+		if eerr != nil {
+			return 0, eerr
+		}
+		fp := SecretFingerprint(newKey, plain)
+		if _, uerr := tx.ExecContext(ctx, `UPDATE secrets SET value_enc=$1, value_fp=$2 WHERE id=$3`, enc, fp, r.id); uerr != nil {
+			return 0, uerr
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(recs), nil
 }
 
 // EncryptSecret 用 AES-256-GCM 加密明文，返回 nonce||ciphertext。

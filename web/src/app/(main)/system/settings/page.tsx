@@ -3,27 +3,50 @@
 import * as React from "react";
 
 import {
+  CopyIcon,
   CpuIcon,
+  EyeIcon,
+  EyeOffIcon,
   FlaskConicalIcon,
   KeyboardIcon,
+  KeyRoundIcon,
   LayersIcon,
   RadioTowerIcon,
+  RefreshCwIcon,
   SearchIcon,
   ShieldAlertIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import type { SecretKeyStatus, Settings } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
+
+function secretKeyStatusLabel(st: SecretKeyStatus | null): string {
+  if (!st?.configured) return "未配置";
+  if (st.source === "env") return `已启用 · 环境变量提供${st.preview ? `（${st.preview}）` : ""}`;
+  return "已启用 · 系统设置";
+}
 
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
@@ -50,6 +73,12 @@ export default function SystemSettingsPage() {
   const [familyMaxOpen, setFamilyMaxOpen] = React.useState("1");
   const [familyMaxFindings, setFamilyMaxFindings] = React.useState("1");
   const [savingFamilyQuota, setSavingFamilyQuota] = React.useState(false);
+  // 凭据库密钥（系统设置页管理；env ARTEX_SECRET_KEY 存在时只读）。
+  const [secretKey, setSecretKey] = React.useState<SecretKeyStatus | null>(null);
+  const [secretKeyInput, setSecretKeyInput] = React.useState("");
+  const [showSecretKey, setShowSecretKey] = React.useState(false);
+  const [savingSecretKey, setSavingSecretKey] = React.useState(false);
+  const [resetKeyOpen, setResetKeyOpen] = React.useState(false);
   // 操作约束注入范围(默认都开)。
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
@@ -113,6 +142,61 @@ export default function SystemSettingsPage() {
       .finally(() => setSavingFamilyQuota(false));
   };
 
+  const applySecretKey = (st: SecretKeyStatus, message: string) => {
+    setSecretKey(st);
+    setSecretKeyInput(st.key || "");
+    setShowSecretKey(false);
+    toast.success(message);
+  };
+
+  const generateSecretKey = () => {
+    setSavingSecretKey(true);
+    api
+      .setSecretKey({ generate: true })
+      .then((st) => {
+        applySecretKey(
+          st,
+          st.migrated
+            ? `已重置密钥，并重新加密 ${st.migrated} 条凭据；请立即复制备份`
+            : "已生成并启用新密钥；请立即复制备份",
+        );
+        setResetKeyOpen(false);
+      })
+      .catch((e) => toast.error("重置失败：" + (e as Error).message))
+      .finally(() => setSavingSecretKey(false));
+  };
+
+  const saveCustomSecretKey = () => {
+    const raw = secretKeyInput.trim();
+    if (!raw) {
+      toast.error("请填写密钥（32 字节 base64 或 64 位 hex），或点击随机生成");
+      return;
+    }
+    if (raw === (secretKey?.key || "")) {
+      toast.info("密钥未变化");
+      return;
+    }
+    setSavingSecretKey(true);
+    api
+      .setSecretKey({ key: raw })
+      .then((st) => {
+        applySecretKey(st, st.migrated ? `已保存密钥，并重新加密 ${st.migrated} 条凭据` : "已保存密钥");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingSecretKey(false));
+  };
+
+  const copySecretKey = async () => {
+    const k = secretKey?.key || "";
+    if (!k) return;
+    try {
+      await navigator.clipboard.writeText(k);
+      toast.success("密钥已复制，请妥善保存");
+    } catch {
+      toast.error("复制失败，请显示后手动复制");
+    }
+  };
+
   const savePython = () => {
     setSaving(true);
     api
@@ -140,6 +224,16 @@ export default function SystemSettingsPage() {
       .catch(() => undefined)
       .finally(() => setLoaded(true));
   }, [apply]);
+
+  React.useEffect(() => {
+    api
+      .secretKey()
+      .then((st) => {
+        setSecretKey(st);
+        setSecretKeyInput(st.key || "");
+      })
+      .catch(() => undefined);
+  }, []);
 
   const toggleTraffic = (v: boolean) => {
     setTrafficCapture(v); // optimistic
@@ -759,6 +853,72 @@ export default function SystemSettingsPage() {
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
+              <KeyRoundIcon className="size-4" />
+              凭据库密钥
+            </CardTitle>
+            <CardDescription>
+              用于加密任务凭据库（secrets）。未配置时「凭据」Tab 与 list_secrets / store_secret / use_secret
+              均不可用。更换密钥会自动用旧密钥解密、新密钥重新加密已有凭据（当前共 {secretKey?.secret_count ?? 0}{" "}
+              条），但密钥丢失后旧密文无法恢复，
+              <b>请复制并妥善备份</b>。环境变量 ARTEX_SECRET_KEY 优先级更高，设置后本页只读。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-4">
+              <Label className="text-sm font-normal text-muted-foreground">当前状态</Label>
+              <Badge variant={secretKey?.configured ? "secondary" : "outline"}>{secretKeyStatusLabel(secretKey)}</Badge>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                id="secret-key"
+                type={showSecretKey ? "text" : "password"}
+                autoComplete="off"
+                spellCheck={false}
+                className="min-w-64 flex-1 font-mono text-xs"
+                placeholder={
+                  secretKey?.source === "env"
+                    ? "由环境变量 ARTEX_SECRET_KEY 提供"
+                    : "32 字节 base64 或 64 位 hex；可粘贴自定义密钥或点击随机生成"
+                }
+                value={secretKeyInput}
+                disabled={!secretKey?.editable || savingSecretKey}
+                onChange={(e) => setSecretKeyInput(e.target.value)}
+              />
+              <Button
+                variant="outline"
+                size="icon"
+                title={showSecretKey ? "隐藏密钥" : "显示密钥"}
+                disabled={!secretKey?.editable}
+                onClick={() => setShowSecretKey((v) => !v)}
+              >
+                {showSecretKey ? <EyeOffIcon className="size-4" /> : <EyeIcon className="size-4" />}
+              </Button>
+              <Button variant="outline" onClick={() => void copySecretKey()} disabled={!secretKey?.key}>
+                <CopyIcon className="size-4" />
+                复制
+              </Button>
+            </div>
+            {secretKey?.editable ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button onClick={saveCustomSecretKey} disabled={!loaded || savingSecretKey || !secretKey?.editable}>
+                  保存自定义密钥
+                </Button>
+                <Button variant="outline" onClick={() => setResetKeyOpen(true)} disabled={!loaded || savingSecretKey}>
+                  <RefreshCwIcon className="size-4" />
+                  随机生成并重置
+                </Button>
+              </div>
+            ) : (
+              <p className="text-muted-foreground text-xs leading-relaxed">
+                当前由环境变量 ARTEX_SECRET_KEY 提供，页面不可修改；如需在页面管理，请移除该环境变量并重启服务。
+              </p>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
               <KeyboardIcon className="size-4" />
               会话输入框发送键位
             </CardTitle>
@@ -787,6 +947,26 @@ export default function SystemSettingsPage() {
           </CardContent>
         </Card>
       </div>
+
+      <AlertDialog open={resetKeyOpen} onOpenChange={setResetKeyOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>随机生成并重置凭据库密钥？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {secretKey && secretKey.secret_count > 0
+                ? `将生成新的 32 字节随机密钥，并用它重新加密已有的 ${secretKey.secret_count} 条凭据（旧密钥随即失效）。请重置后立即复制备份；密钥丢失后密文无法恢复。`
+                : "将生成新的 32 字节随机密钥并立即启用。请生成后立即复制备份；密钥丢失后密文无法恢复。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={savingSecretKey}>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void generateSecretKey()} disabled={savingSecretKey}>
+              {savingSecretKey ? <Spinner data-icon="inline-start" /> : null}
+              确认重置
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

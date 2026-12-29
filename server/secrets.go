@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -19,7 +20,8 @@ import (
 )
 
 // 秘密库 HTTP 接口与工具层实现（docs/spec-dedupe-family-secrets.md §3）。
-// 未配置 ARTEX_SECRET_KEY 时所有 /api/secrets* 接口返回 503，其余功能不受影响。
+// 未配置密钥（环境变量 ARTEX_SECRET_KEY 或系统设置 secret_key 都没有）时
+// 所有 /api/secrets* 接口返回 503，其余功能不受影响。
 
 const secretPlaceholder = "{{secret}}"
 
@@ -32,13 +34,28 @@ func (s *Server) registerSecrets(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/secrets/{id}", s.deleteSecret)
 }
 
-func secretKeyOr503(w http.ResponseWriter) ([]byte, bool) {
-	key, err := db.LoadSecretKey()
+// lockSecretKey 在读锁内解析当前生效的密钥（env 优先，其次 settings.secret_key）。
+// 持有读锁期间密钥轮换（写锁）会等待，避免「旧密钥读到一半、库里已换新密钥」的竞态。
+// 失败时写 503 并返回 ok=false；成功时必须调用 unlock。
+func (s *Server) lockSecretKey(w http.ResponseWriter) (key []byte, unlock func(), ok bool) {
+	s.secretKeyMu.RLock()
+	key, _, err := s.m.pg.ResolveSecretKey()
 	if err != nil {
+		s.secretKeyMu.RUnlock()
 		writeErr(w, 503, err.Error())
-		return nil, false
+		return nil, nil, false
 	}
-	return key, true
+	return key, s.secretKeyMu.RUnlock, true
+}
+
+// requireSecretKey 只校验密钥是否可用（列表/删除等不需要密钥本身的操作）。
+func (s *Server) requireSecretKey(w http.ResponseWriter) bool {
+	_, unlock, ok := s.lockSecretKey(w)
+	if !ok {
+		return false
+	}
+	unlock()
+	return true
 }
 
 func (s *Server) taskIDFromPath(w http.ResponseWriter, r *http.Request) (int64, bool) {
@@ -76,7 +93,7 @@ func (s *Server) resolveSecretTask(r *http.Request, secretID int64, hint string)
 }
 
 func (s *Server) listTaskSecrets(w http.ResponseWriter, r *http.Request) {
-	if _, ok := secretKeyOr503(w); !ok {
+	if !s.requireSecretKey(w) {
 		return
 	}
 	taskID, ok := s.taskIDFromPath(w, r)
@@ -92,10 +109,11 @@ func (s *Server) listTaskSecrets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createTaskSecret(w http.ResponseWriter, r *http.Request) {
-	key, ok := secretKeyOr503(w)
+	key, unlock, ok := s.lockSecretKey(w)
 	if !ok {
 		return
 	}
+	defer unlock()
 	taskID, ok := s.taskIDFromPath(w, r)
 	if !ok {
 		return
@@ -128,7 +146,7 @@ func (s *Server) createTaskSecret(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listTaskSecretReveals(w http.ResponseWriter, r *http.Request) {
-	if _, ok := secretKeyOr503(w); !ok {
+	if !s.requireSecretKey(w) {
 		return
 	}
 	taskID, ok := s.taskIDFromPath(w, r)
@@ -144,10 +162,11 @@ func (s *Server) listTaskSecretReveals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) revealSecret(w http.ResponseWriter, r *http.Request) {
-	key, ok := secretKeyOr503(w)
+	key, unlock, ok := s.lockSecretKey(w)
 	if !ok {
 		return
 	}
+	defer unlock()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeErr(w, 400, "bad secret id")
@@ -171,7 +190,7 @@ func (s *Server) revealSecret(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) patchSecret(w http.ResponseWriter, r *http.Request) {
-	if _, ok := secretKeyOr503(w); !ok {
+	if !s.requireSecretKey(w) {
 		return
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -215,7 +234,7 @@ func (s *Server) patchSecret(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteSecret(w http.ResponseWriter, r *http.Request) {
-	if _, ok := secretKeyOr503(w); !ok {
+	if !s.requireSecretKey(w) {
 		return
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -245,6 +264,15 @@ func (s *Server) deleteSecret(w http.ResponseWriter, r *http.Request) {
 type secretService struct {
 	pg      *db.DB
 	traffic trafficProxy
+	keyMu   *sync.RWMutex // 与 Server.secretKeyMu 共享；测试直接构造时可为 nil
+}
+
+func (sv *secretService) lockKey() func() {
+	if sv.keyMu != nil {
+		sv.keyMu.RLock()
+		return sv.keyMu.RUnlock
+	}
+	return func() {}
 }
 
 // trafficProxy 只暴露用 secretService 需要的代理地址（*traffic.Traffic 满足）。
@@ -257,7 +285,7 @@ func (s *Server) secretService() *secretService {
 	if s.m.traffic != nil {
 		tr = s.m.traffic
 	}
-	return &secretService{pg: s.m.pg, traffic: tr}
+	return &secretService{pg: s.m.pg, traffic: tr, keyMu: &s.secretKeyMu}
 }
 
 func (sv *secretService) List(ctx context.Context, taskID int64) ([]*db.Secret, error) {
@@ -265,12 +293,26 @@ func (sv *secretService) List(ctx context.Context, taskID int64) ([]*db.Secret, 
 }
 
 func (sv *secretService) Store(ctx context.Context, taskID int64, in db.SecretInput) (*db.Secret, bool, error) {
-	key, err := db.LoadSecretKey()
+	unlock := sv.lockKey()
+	defer unlock()
+	key, _, err := sv.pg.ResolveSecretKey()
 	if err != nil {
 		return nil, false, err
 	}
 	in.TaskID = taskID
 	return sv.pg.CreateSecret(ctx, key, in)
+}
+
+// secretValue 在密钥读锁内解析当前密钥并解密取明文；锁只覆盖「取密钥 + 解密」，
+// 后续代发 HTTP 请求不占锁，避免密钥轮换被慢请求阻塞。
+func (sv *secretService) secretValue(ctx context.Context, taskID, secretID int64) (string, *db.Secret, error) {
+	unlock := sv.lockKey()
+	defer unlock()
+	key, _, err := sv.pg.ResolveSecretKey()
+	if err != nil {
+		return "", nil, err
+	}
+	return sv.pg.GetSecretValue(ctx, key, taskID, secretID)
 }
 
 func truncateRunes(s string, max int) string {
@@ -289,11 +331,7 @@ func redactToRef(s, value string, secretID int64) string {
 }
 
 func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req agent.SecretUseRequest) (*agent.SecretUseResult, error) {
-	key, err := db.LoadSecretKey()
-	if err != nil {
-		return nil, err
-	}
-	value, sec, err := sv.pg.GetSecretValue(ctx, key, taskID, secretID)
+	value, sec, err := sv.secretValue(ctx, taskID, secretID)
 	if err != nil {
 		if errors.Is(err, db.ErrSecretNotFound) {
 			return nil, fmt.Errorf("secret #%d 不存在或不属于本任务", secretID)

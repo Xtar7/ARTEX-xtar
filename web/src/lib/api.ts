@@ -74,6 +74,7 @@ import type {
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  SecretKeyStatus,
   SecretReveal,
   SessionTokenUsage,
   Settings,
@@ -861,6 +862,10 @@ export const api = {
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  // 凭据库密钥管理：generate=true 随机生成并重置；key=... 保存自定义密钥。
+  // 已有凭据时服务端会用旧密钥解密、新密钥重加密（迁移），旧密钥不可用则拒绝。
+  secretKey: () => get<SecretKeyStatus>(`/settings/secret-key`),
+  setSecretKey: (body: { key?: string; generate?: boolean }) => put<SecretKeyStatus>(`/settings/secret-key`, body),
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
     web_search_backend?: string;

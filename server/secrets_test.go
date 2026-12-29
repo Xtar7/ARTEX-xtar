@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -307,5 +308,125 @@ func TestSecretServiceUseStrict(t *testing.T) {
 	}
 	if redirectedHits != 0 || rres.Status != http.StatusFound {
 		t.Fatalf("use_secret must not follow redirects: hits=%d status=%d", redirectedHits, rres.Status)
+	}
+}
+
+// TestSecretKeySettingsAPI 验证系统设置页的密钥管理：页面生成/重置密钥、轮换时迁移已有凭据、
+// 环境变量优先级（env 存在时页面只读）。
+func TestSecretKeySettingsAPI(t *testing.T) {
+	t.Setenv("ARTEX_SECRET_KEY", "")
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+	td := t.TempDir()
+	s := New(context.Background(), m, td, td, td)
+	h := s.Handler()
+	tok, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func(method, path string, body any) (int, map[string]any) {
+		var req *http.Request
+		if body != nil {
+			b, _ := json.Marshal(body)
+			req = httptest.NewRequest(method, path, bytes.NewReader(b))
+		} else {
+			req = httptest.NewRequest(method, path, nil)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	// 记录并恢复 settings.secret_key，避免污染共享测试库
+	oldKey, hadOld, _ := m.pg.GetSetting(db.SecretKeySettingKey)
+	defer func() {
+		if hadOld {
+			_ = m.pg.SetSetting(db.SecretKeySettingKey, oldKey)
+		} else {
+			_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, db.SecretKeySettingKey)
+		}
+	}()
+	_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, db.SecretKeySettingKey)
+
+	// 1) 未配置：可编辑
+	code, out := do("GET", "/api/settings/secret-key", nil)
+	if code != 200 || out["configured"] != false || out["editable"] != true {
+		t.Fatalf("initial status: code=%d out=%v", code, out)
+	}
+
+	// 2) 页面生成密钥
+	code, out = do("PUT", "/api/settings/secret-key", map[string]any{"generate": true})
+	if code != 200 || out["configured"] != true || out["source"] != "settings" || out["editable"] != true {
+		t.Fatalf("generate: code=%d out=%v", code, out)
+	}
+	key1Raw, _ := out["key"].(string)
+	key1, err := db.ParseSecretKey(key1Raw)
+	if err != nil {
+		t.Fatalf("generated key invalid: %q %v", key1Raw, err)
+	}
+	if out["migrated"].(float64) != 0 {
+		t.Fatalf("expected migrated=0, got %v", out["migrated"])
+	}
+
+	// 3) 用该密钥写入一条凭据
+	task, err := m.pg.CreateTask("密钥设置测试", "目标", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.pg.DeleteTask(task.ID)
+	const plain = "RotateMe-Secret-123"
+	sec, _, err := m.pg.CreateSecret(context.Background(), key1, db.SecretInput{TaskID: task.ID, Kind: "password", Value: plain})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4) 再次随机生成：已有凭据被迁移，旧明文仍可 reveal
+	code, out = do("PUT", "/api/settings/secret-key", map[string]any{"generate": true})
+	if code != 200 || out["source"] != "settings" || out["migrated"].(float64) < 1 {
+		t.Fatalf("rotate: code=%d out=%v", code, out)
+	}
+	key2Raw, _ := out["key"].(string)
+	if key2Raw == key1Raw {
+		t.Fatal("rotated key should differ")
+	}
+	code, out = do("POST", "/api/secrets/"+strconv.FormatInt(sec.ID, 10)+"/reveal?task_id="+strconv.FormatInt(task.ID, 10), nil)
+	if code != 200 || out["value"] != plain {
+		t.Fatalf("reveal after rotate: code=%d out=%v", code, out)
+	}
+
+	// 5) 自定义密钥：非法格式拒绝，合法 base64 接受
+	code, _ = do("PUT", "/api/settings/secret-key", map[string]any{"key": "too-short"})
+	if code != 400 {
+		t.Fatalf("bad key should 400, got %d", code)
+	}
+	custom := make([]byte, 32)
+	if _, err := rand.Read(custom); err != nil {
+		t.Fatal(err)
+	}
+	customRaw := base64.StdEncoding.EncodeToString(custom)
+	code, out = do("PUT", "/api/settings/secret-key", map[string]any{"key": customRaw})
+	if code != 200 || out["key"] != customRaw || out["migrated"].(float64) < 1 {
+		t.Fatalf("custom key: code=%d out=%v", code, out)
+	}
+	code, out = do("POST", "/api/secrets/"+strconv.FormatInt(sec.ID, 10)+"/reveal?task_id="+strconv.FormatInt(task.ID, 10), nil)
+	if code != 200 || out["value"] != plain {
+		t.Fatalf("reveal after custom key: code=%d out=%v", code, out)
+	}
+
+	// 6) 环境变量优先：页面只读，PUT 拒绝
+	t.Setenv("ARTEX_SECRET_KEY", key1Raw)
+	code, out = do("GET", "/api/settings/secret-key", nil)
+	if code != 200 || out["source"] != "env" || out["editable"] != false {
+		t.Fatalf("env status: code=%d out=%v", code, out)
+	}
+	code, _ = do("PUT", "/api/settings/secret-key", map[string]any{"generate": true})
+	if code != 409 {
+		t.Fatalf("env locked PUT should 409, got %d", code)
 	}
 }

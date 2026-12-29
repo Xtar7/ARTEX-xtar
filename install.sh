@@ -9,8 +9,6 @@ warn(){ printf '\033[33m[!]\033[0m %s\n' "$*"; }
 die(){  printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 ask(){  local p="$1" d="${2:-}" a; read -rp "$p${d:+ [$d]}: " a; echo "${a:-$d}"; }
 rand(){ head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24; }
-# 凭据库密钥：32 字节 base64（openssl 优先，缺失时退回 /dev/urandom）
-randkey(){ openssl rand -base64 32 2>/dev/null || { head -c 32 /dev/urandom | base64 | tr -d '\n'; echo; }; }
 
 # ── docker 环境检测 / 自动安装 ───────────────────
 ensure_docker(){
@@ -37,15 +35,13 @@ install_docker(){
   ensure_docker
   if [ ! -f .env ]; then
     cp .env.example .env 2>/dev/null || true
-    local pw key sec
+    local pw key
     pw="$(ask 'Postgres 密码（回车随机生成）' "$(rand)")"
     key="$(ask 'ANTHROPIC_API_KEY（可留空，后续在 UI 配）' '')"
-    sec="$(ask '凭据库密钥 ARTEX_SECRET_KEY（回车随机生成，请备份）' "$(randkey)")"
     sed -i.bak "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${pw}|" .env
     sed -i.bak "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${key}|" .env
-    sed -i.bak "s|^ARTEX_SECRET_KEY=.*|ARTEX_SECRET_KEY=${sec}|" .env
     rm -f .env.bak
-    ok "已生成 .env（POSTGRES_PASSWORD 与 ARTEX_SECRET_KEY 已设置）"
+    ok "已生成 .env（POSTGRES_PASSWORD 已设置；凭据库密钥可在系统设置页生成）"
   else
     info "沿用已存在的 .env"
   fi

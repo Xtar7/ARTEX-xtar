@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -146,5 +147,25 @@ func TestSecretsCRUD(t *testing.T) {
 	}
 	if reveals, _ := d.ListSecretReveals(ctx, tk.ID); len(reveals) != 0 {
 		t.Fatalf("reveals should cascade delete: %+v", reveals)
+	}
+}
+
+func TestParseSecretKey(t *testing.T) {
+	key := testSecretKey(t)
+	// 标准 base64 / 无填充 base64 / hex 都接受
+	for _, raw := range []string{
+		base64.StdEncoding.EncodeToString(key),
+		base64.RawStdEncoding.EncodeToString(key),
+		hex.EncodeToString(key),
+	} {
+		got, err := ParseSecretKey(raw)
+		if err != nil || !bytes.Equal(got, key) {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{"", "   ", "short", strings.Repeat("z", 64), "not-base64!!!"} {
+		if _, err := ParseSecretKey(raw); err == nil {
+			t.Fatalf("parse %q should fail", raw)
+		}
 	}
 }

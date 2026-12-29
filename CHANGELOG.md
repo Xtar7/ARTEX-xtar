@@ -14,6 +14,7 @@
 
 #### 优化
 
+- **凭据库密钥改为可在系统设置页管理**：新增「系统设置 → 凭据库密钥」卡片，支持一键随机生成/重置（`GET/PUT /api/settings/secret-key`）与自定义密钥（32 字节 base64 或 64 位 hex）；重置时自动用旧密钥解密、新密钥重新加密已有凭据并重算 HMAC 指纹（同一事务，失败整体回滚），旧密钥不可用且已有凭据时拒绝更换。密钥保存在 `settings.secret_key`，环境变量 `ARTEX_SECRET_KEY` 仍优先（此时页面只读）；`docker-compose.yml` 补上 `ARTEX_SECRET_KEY` 透传。
 - 提示词同步凭据与查重/配额约定：凭据只走 `store_secret`/`use_secret`、引用写 `secret_ref:<id>`，`report_finding` 传根因签名参数，`add_intent` 超限时带 `family_key`/`override_reason`。
 
 ### 执行计划（定时任务）
