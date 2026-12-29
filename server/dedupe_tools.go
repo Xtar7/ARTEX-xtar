@@ -15,7 +15,7 @@ func (s *Server) seedDedupeTools() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	keys := map[string]bool{"report_finding": true, "list_findings": true, "append_finding_instance": true}
+	keys := map[string]bool{"report_finding": true, "list_findings": true, "append_finding_instance": true, "add_intent": true}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !keys[sd.Key] {
 			continue

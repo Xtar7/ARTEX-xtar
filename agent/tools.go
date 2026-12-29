@@ -38,6 +38,9 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 		} else if tg, ok := p["target_id"]; ok && tg != nil && tg != "" {
 			m["asset_ids"] = []any{tg}
 		}
+		if fk, ok := p["family_key"].(string); ok && fk != "" {
+			m["family_key"] = fk
+		}
 		if ps := parentsOf[n.ID]; len(ps) > 0 {
 			m["parents"] = ps // 上游：本意图派生自哪些节点（多个事实可共同产生一个意图）
 		}
@@ -522,6 +525,10 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// 资产覆盖度功能关闭时(coverageDisabled)：只保留 host_count(目标主机数的感知信息)，
 	// 丢弃 denominator/tested/pct/by_type/note 等覆盖度度量，避免污染上下文、也不诱导
 	// 已隐藏的 add_task_scope/list_untested_assets。
+	if stats, err := t.ts.FamilyStats(); err == nil && len(stats) > 0 {
+		// 漏洞族统计（§2.3）：planner 一眼看到撞了哪个族 / 哪族被冻结。
+		out["family_stats"] = stats
+	}
 	if t.as != nil && t.ts != nil && t.taskID > 0 {
 		{
 			m := map[string]any{}
@@ -1027,10 +1034,12 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem 是 add_intent 批量/单条的一条探索方向。
 type intentItem struct {
-	Summary   string            `json:"summary"`
-	AssetIDs  []json.RawMessage `json:"asset_ids"`
-	ParentIDs []json.RawMessage `json:"parent_ids"`
-	Priority  int               `json:"priority"`
+	Summary        string            `json:"summary"`
+	AssetIDs       []json.RawMessage `json:"asset_ids"`
+	ParentIDs      []json.RawMessage `json:"parent_ids"`
+	Priority       int               `json:"priority"`
+	FamilyKey      string            `json:"family_key"`
+	OverrideReason string            `json:"override_reason"`
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1056,6 +1065,23 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if priority == 0 {
 		priority = 5
 	}
+	// 漏洞族软配额（§2）：family_key 显式传入优先，否则从 summary 的「同族:」行兜底解析；
+	// 仍为空则不做配额（旧行为）。带 override_reason 放行并写入 intent meta。
+	familyKey := strings.TrimSpace(it.FamilyKey)
+	if familyKey == "" {
+		familyKey = db.ParseFamilyKeyFromSummary(it.Summary)
+	}
+	overrideReason := strings.TrimSpace(it.OverrideReason)
+	if familyKey != "" {
+		quota := t.ts.FamilyQuotaConfig()
+		allowed, existingID, _, err := t.ts.CheckFamilyQuota(familyKey, quota.MaxOpenPerFamily)
+		if err != nil {
+			return 0, fmt.Errorf("family_quota 检查失败：%w", err)
+		}
+		if !allowed && overrideReason == "" {
+			return 0, fmt.Errorf("%s", db.FormatFamilyQuotaRejection(existingID, familyKey))
+		}
+	}
 	anchors := pidList(it.AssetIDs)
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
@@ -1076,9 +1102,22 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
+	if familyKey != "" {
+		payload["family_key"] = familyKey
+	}
+	if overrideReason != "" {
+		payload["override_reason"] = overrideReason
+		payload["approver"] = "planner"
+	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
 		return 0, err
+	}
+	if familyKey != "" {
+		if err := t.ts.SetNodeFamilyKey(id, familyKey); err != nil {
+			_ = t.ts.DiscardOpenIntent(id)
+			return 0, fmt.Errorf("写入 family_key 失败：%w", err)
+		}
 	}
 	// upstream lineage: link each (validated) fact/finding parent → this intent, so
 	// "multiple facts combine into one new intent" is expressible.
@@ -1105,6 +1144,8 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 			"priority":   intp("优先级 0-10，默认5"),
+			"family_key": str("可选：漏洞族标识（根因签名或 root_cause_sig 短哈希）。同族同时只允许 1 条 open/running 意图（软配额，可配置）；省略时从 summary 的「同族:」行首项自动提取，提取不到则不限额。"),
+			"override_reason": str("可选：同族已有 active 意图时仍需扩测的理由；带上即放行并写入 intent meta（approver=planner）。"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {

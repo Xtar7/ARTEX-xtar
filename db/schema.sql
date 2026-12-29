@@ -1417,3 +1417,10 @@ CREATE TABLE IF NOT EXISTS finding_instances (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_finding_instances_finding ON finding_instances(finding_id);
+
+-- =====================================================================
+-- P. 漏洞族软配额（docs/spec-dedupe-family-secrets.md §2.1）
+-- =====================================================================
+-- family_key：意图所属的「漏洞族」（根因签名或 root_cause_sig 短哈希）；空 = 不参与配额（旧行为）。
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS family_key TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_exp_nodes_family ON exploration_nodes(exploration_id, family_key) WHERE kind='intent' AND family_key <> '';

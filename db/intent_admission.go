@@ -1,6 +1,189 @@
 package db
 
-import "fmt"
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// 漏洞族软配额（docs/spec-dedupe-family-secrets.md §2）：
+//   - 配置放 settings 键 family_quota（JSON），可热改，默认 {1,1}；
+//   - 只在 admission 层挡（add_intent），带 override_reason 可放行；
+//   - family_key 为空不做配额（旧行为，零破坏）。
+
+const FamilyQuotaSettingKey = "family_quota"
+
+// FamilyQuotaConfig 是 family_quota 设置的结构。
+type FamilyQuotaConfig struct {
+	MaxOpenPerFamily     int `json:"max_open_per_family"`
+	MaxFindingsPerFamily int `json:"max_findings_per_family"`
+}
+
+// DefaultFamilyQuota 是未配置时的默认值。
+func DefaultFamilyQuota() FamilyQuotaConfig {
+	return FamilyQuotaConfig{MaxOpenPerFamily: 1, MaxFindingsPerFamily: 1}
+}
+
+// FamilyQuotaConfig 读取配额配置（缺省/解析失败回退默认值）。max <= 0 表示不限制。
+func (d *DB) FamilyQuotaConfig() FamilyQuotaConfig {
+	cfg := DefaultFamilyQuota()
+	v, ok, err := d.GetSetting(FamilyQuotaSettingKey)
+	if err != nil || !ok || strings.TrimSpace(v) == "" {
+		return cfg
+	}
+	if err := json.Unmarshal([]byte(v), &cfg); err != nil {
+		return DefaultFamilyQuota()
+	}
+	return cfg
+}
+
+// FamilyQuotaConfig 供 agent 工具层读取当前配额（每次热读 settings）。
+func (s *ExplorationStore) FamilyQuotaConfig() FamilyQuotaConfig { return s.db.FamilyQuotaConfig() }
+
+// FamilyOpenIntents 统计同 exploration 同 family_key 的 active（open/running）意图数量，
+// 并返回其中最新一条的 id（用于拒绝提示里的 #N）。
+func (s *ExplorationStore) FamilyOpenIntents(familyKey string) (latestID int64, count int, err error) {
+	familyKey = strings.TrimSpace(familyKey)
+	if familyKey == "" {
+		return 0, 0, nil
+	}
+	rows, err := s.db.Query(`SELECT id FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND family_key=$2 AND state IN ('open','running')
+ORDER BY id DESC`, s.expID, familyKey)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return 0, 0, err
+		}
+		if latestID == 0 {
+			latestID = id
+		}
+		count++
+	}
+	return latestID, count, rows.Err()
+}
+
+// CheckFamilyQuota 判断在 maxOpenPerFamily 限制下是否还能新增一条该族意图。
+// 返回 (允许, 已有 active 最新 id, 已有 active 数量)。
+func (s *ExplorationStore) CheckFamilyQuota(familyKey string, maxOpenPerFamily int) (allowed bool, existingID int64, openCount int, err error) {
+	existingID, openCount, err = s.FamilyOpenIntents(familyKey)
+	if err != nil {
+		return false, 0, 0, err
+	}
+	if maxOpenPerFamily <= 0 {
+		return true, existingID, openCount, nil
+	}
+	return openCount < maxOpenPerFamily, existingID, openCount, nil
+}
+
+// SetNodeFamilyKey 写入意图节点的 family_key 列。
+func (s *ExplorationStore) SetNodeFamilyKey(id int64, familyKey string) error {
+	_, err := s.db.Exec(`UPDATE exploration_nodes SET family_key=$2 WHERE id=$1 AND exploration_id=$3`, id, strings.TrimSpace(familyKey), s.expID)
+	return err
+}
+
+// FamilyStat 是 graph_overview.family_stats 的单族统计。
+type FamilyStat struct {
+	Open     int  `json:"open"`
+	Findings int  `json:"findings"`
+	Frozen   bool `json:"frozen"`
+}
+
+// FamilyStats 统计本 exploration 下各族的 active 意图数、同族 finding 数与冻结标记。
+// 说明：frozen 为只读启发式（族内无 active 意图、已有结束意图且 0 finding），不强制拒绝。
+func (s *ExplorationStore) FamilyStats() (map[string]FamilyStat, error) {
+	rows, err := s.db.Query(`SELECT family_key,
+ COALESCE(SUM(CASE WHEN state IN ('open','running') THEN 1 ELSE 0 END),0),
+ COALESCE(SUM(CASE WHEN state IN ('done','blocked','exhausted','stopped') THEN 1 ELSE 0 END),0)
+FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND family_key <> ''
+GROUP BY family_key`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]FamilyStat{}
+	finished := map[string]int{}
+	for rows.Next() {
+		var key string
+		var open, done int
+		if err := rows.Scan(&key, &open, &done); err != nil {
+			return nil, err
+		}
+		out[key] = FamilyStat{Open: open}
+		finished[key] = done
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for key, st := range out {
+		var n int
+		// family_key 可以是 root_cause_sig 全量或短哈希前缀。
+		err := s.db.QueryRow(`SELECT count(*) FROM findings f
+JOIN exploration_nodes n ON n.id=f.node_id
+WHERE n.exploration_id=$1 AND f.root_cause_sig <> ''
+  AND (f.root_cause_sig=$2 OR f.root_cause_sig LIKE $3 ESCAPE '\')`, s.expID, key, escapeLike(key)+"%").Scan(&n)
+		if err != nil && err != sql.ErrNoRows {
+			return nil, err
+		}
+		st.Findings = n
+		st.Frozen = st.Open == 0 && finished[key] > 0 && n == 0
+		out[key] = st
+	}
+	return out, nil
+}
+
+// escapeLike 转义 LIKE 通配符（配合 ESCAPE '\'）。
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// ParseFamilyKeyFromSummary 从 planner 的 summary 约定行「同族: <finding id 或 根因签名>」
+// 解析首项作为 family_key 兜底；解析不到返回空串（跳过配额）。
+func ParseFamilyKeyFromSummary(summary string) string {
+	for _, line := range strings.Split(summary, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rest string
+		switch {
+		case strings.HasPrefix(line, "同族:"):
+			rest = strings.TrimSpace(strings.TrimPrefix(line, "同族:"))
+		case strings.HasPrefix(line, "同族："):
+			rest = strings.TrimSpace(strings.TrimPrefix(line, "同族："))
+		case strings.HasPrefix(line, "**同族:**"), strings.HasPrefix(line, "**同族：**"):
+			rest = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "**同族:**"), "**同族：**"))
+		default:
+			continue
+		}
+		if rest == "" {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		key := strings.Trim(fields[0], " \t，,。；;｜|（）()[]【】\"'`")
+		if key != "" {
+			return key
+		}
+	}
+	return ""
+}
+
+// FormatFamilyQuotaRejection 构造拒绝文案（含 can_override 指引）。
+func FormatFamilyQuotaRejection(existingID int64, familyKey string) string {
+	if existingID > 0 {
+		return fmt.Sprintf("family_quota: 同族 %q 已有 active 意图 #%d，如需扩测请带 override_reason 重试（can_override=true）", familyKey, existingID)
+	}
+	return fmt.Sprintf("family_quota: 同族 %q 已有 active 意图，如需扩测请带 override_reason 重试（can_override=true）", familyKey)
+}
 
 // DiscardOpenIntent compensates a follow-up creation when task admission fails.
 // The task execution gate must still be held by the caller, so the intent cannot
