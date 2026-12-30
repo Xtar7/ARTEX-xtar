@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { EyeIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
+import { EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -326,7 +326,11 @@ export function SecretsTab({ taskId }: { taskId: string }) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-sm">
-            <EyeIcon className="size-4" />
+            {exportPlaintext ? (
+              <EyeIcon className="size-4 text-amber-600 dark:text-amber-400" />
+            ) : (
+              <EyeOffIcon className="size-4 text-muted-foreground" />
+            )}
             漏洞详情复制/下载包含明文凭据
           </CardTitle>
           <CardDescription>

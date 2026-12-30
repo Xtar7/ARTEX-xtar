@@ -30,6 +30,7 @@
 
 - **凭据库密钥改为可在系统设置页管理**：新增「系统设置 → 凭据库密钥」卡片，支持一键随机生成/重置（`GET/PUT /api/settings/secret-key`）与自定义密钥（32 字节 base64 或 64 位 hex）；重置时自动用旧密钥解密、新密钥重新加密已有凭据并重算 HMAC 指纹（同一事务，失败整体回滚），旧密钥不可用且已有凭据时拒绝更换。密钥只保存在 `settings.secret_key`（不再读取环境变量，`.env`/compose 已移除该项），随数据库持久化；「复制密钥」兼容 HTTP 非安全上下文，隐藏（星号）与显示状态均可一键复制。
 - 提示词同步凭据与查重/配额约定：凭据只走 `store_secret`/`use_secret`、引用写 `secret_ref:<id>`，`report_finding` 传根因签名参数，`add_intent` 超限时带 `family_key`/`override_reason`；worker 提示词与 `report_finding` 工具说明补充「同族 finding 达上限被 `family_quota` 拒绝时改用 `append_finding_instance`」。
+- 凭据 Tab 的「漏洞详情复制/下载包含明文凭据」开关图标改为随状态切换：关闭时为置灰的闭眼图标，开启时为琥珀色睁眼图标。
 - **清理孤儿代码**：移除不可达的 `agent/goals.go:DecomposeGoals`、`db/nkey.go` 中未使用的键生成函数、`enrich.isBlank`、`db.FindingIDByNodeID`，以及前端 `api.ts` 中 15 个无调用方的客户端方法；`deleteTaskFiles`、`sidequestion.BuildRequest`、`guard.New` 仍被测试引用，保留。
 
 ### 执行计划（定时任务）
