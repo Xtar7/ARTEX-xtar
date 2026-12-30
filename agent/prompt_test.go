@@ -5,6 +5,22 @@ import (
 	"testing"
 )
 
+func TestRenderSecretPlaceholder(t *testing.T) {
+	// 提示词里的 {{secret}} 是 use_secret 的业务占位符，必须原样保留，
+	// 不能被 text/template 当成未定义函数而报错。
+	out, err := renderTmpl("Authorization: Bearer {{secret}} / {{.Goal}}", PlannerVars{Goal: "g"})
+	if err != nil {
+		t.Fatalf("render with {{secret}}: %v", err)
+	}
+	if out != "Authorization: Bearer {{secret}} / g" {
+		t.Fatalf("unexpected render: %q", out)
+	}
+	// 内置 worker 默认提示词（含 {{secret}}）应能正常渲染。
+	if got := renderSystem("worker", workerDefaultTmpl, WorkerVars{DataDir: "/data"}); !strings.Contains(got, "{{secret}}") {
+		t.Fatalf("worker default prompt lost {{secret}} placeholder")
+	}
+}
+
 func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	t.Cleanup(func() { PromptOverride = nil })
 

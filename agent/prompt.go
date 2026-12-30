@@ -52,8 +52,19 @@ func renderSystem(agentKey, def string, vars any) string {
 	return def
 }
 
+// promptFuncs 注册提示词模板里的业务字面量函数。
+// use_secret 约定用 {{secret}} 占位凭据；Go text/template 会把 {{secret}} 当成
+// 未定义函数而报 "function \"secret\" not defined"，这里注册同名函数原样返回
+// 字面量 "{{secret}}"，提示词可以直接写 {{secret}} 而无需转义。
+var promptFuncs = template.FuncMap{
+	"secret": func() string { return "{{secret}}" },
+}
+
+// PromptFuncs 返回提示词模板可用的函数表（server 校验/预览与 agent 渲染共用）。
+func PromptFuncs() template.FuncMap { return promptFuncs }
+
 func renderTmpl(tmpl string, vars any) (string, error) {
-	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
+	t, err := template.New("p").Funcs(promptFuncs).Option("missingkey=error").Parse(tmpl)
 	if err != nil {
 		return "", err
 	}

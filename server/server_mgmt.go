@@ -2145,7 +2145,7 @@ func withGlobalVars(vars []db.PromptVar) []db.PromptVar {
 // validateTemplate parses the template and rejects any {{.Var}} not in the catalog.
 // Returns "" if valid, otherwise an error message.
 func validateTemplate(tmpl string, catalog []db.PromptVar) string {
-	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
+	t, err := template.New("p").Funcs(agent.PromptFuncs()).Option("missingkey=error").Parse(tmpl)
 	if err != nil {
 		return "模板语法错误: " + err.Error()
 	}
@@ -2163,7 +2163,7 @@ func validateTemplate(tmpl string, catalog []db.PromptVar) string {
 
 // renderPrompt renders with example values (catalog example overridden by sample).
 func renderPrompt(tmpl string, catalog []db.PromptVar, sample map[string]string) (string, error) {
-	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
+	t, err := template.New("p").Funcs(agent.PromptFuncs()).Option("missingkey=error").Parse(tmpl)
 	if err != nil {
 		return "", err
 	}
