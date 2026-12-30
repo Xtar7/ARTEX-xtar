@@ -4,13 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
 
 // 漏洞族软配额（docs/spec-dedupe-family-secrets.md §2）：
-//   - 配置放 settings 键 family_quota（JSON），可热改，默认 {1,1}；
-//   - 只在 admission 层挡（add_intent），带 override_reason 可放行；
+//   - 配置放 settings 键 family_quota（JSON），可热改，默认 {1,0}；
+//   - 意图侧：只在 admission 层挡（add_intent），带 override_reason 可放行；
+//   - finding 侧：查重未命中、即将新建 finding 时按族限制同任务 finding 总量；
 //   - family_key 为空不做配额（旧行为，零破坏）。
 
 const FamilyQuotaSettingKey = "family_quota"
@@ -22,8 +24,11 @@ type FamilyQuotaConfig struct {
 }
 
 // DefaultFamilyQuota 是未配置时的默认值。
+// max_findings_per_family 默认 0（不限制）：finding 侧族键会退化到模型自由填写的
+// root_cause 标签，粒度不稳定，默认开启容易误伤合法多漏洞；需要按族限制 finding
+// 总量时在系统设置显式配置。
 func DefaultFamilyQuota() FamilyQuotaConfig {
-	return FamilyQuotaConfig{MaxOpenPerFamily: 1, MaxFindingsPerFamily: 1}
+	return FamilyQuotaConfig{MaxOpenPerFamily: 1, MaxFindingsPerFamily: 0}
 }
 
 // FamilyQuotaConfig 读取配额配置（缺省/解析失败回退默认值）。max <= 0 表示不限制。
@@ -88,6 +93,86 @@ func (s *ExplorationStore) SetNodeFamilyKey(id int64, familyKey string) error {
 	return err
 }
 
+// familyQuotaConfigTx 在调用方事务内读取配额配置（缺省/解析失败回退默认值）。
+func familyQuotaConfigTx(tx *sql.Tx) FamilyQuotaConfig {
+	cfg := DefaultFamilyQuota()
+	var v string
+	err := tx.QueryRow(`SELECT value FROM settings WHERE key=$1`, FamilyQuotaSettingKey).Scan(&v)
+	if err != nil || strings.TrimSpace(v) == "" {
+		return cfg
+	}
+	if err := json.Unmarshal([]byte(v), &cfg); err != nil {
+		return DefaultFamilyQuota()
+	}
+	return cfg
+}
+
+// FindingFamilyKeyTx 取新建 finding 的族键：优先继承关联意图的 family_key；
+// 取不到时退化为 root_cause 标签（不含路径，避免用几乎不重复的 root_cause_sig）。
+func FindingFamilyKeyTx(tx *sql.Tx, intentID, explorationID int64, rootCause string) (string, error) {
+	if intentID > 0 {
+		var key string
+		err := tx.QueryRow(`SELECT COALESCE(family_key,'') FROM exploration_nodes
+WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, intentID, explorationID).Scan(&key)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if key = strings.TrimSpace(key); key != "" {
+			return key, nil
+		}
+	}
+	return strings.TrimSpace(rootCause), nil
+}
+
+// FamilyFindingsTx 统计同任务同族未合并、非误报/忽略的 finding 数量与最新一条 id。
+func FamilyFindingsTx(tx *sql.Tx, taskID int64, familyKey string) (latestID int64, count int, err error) {
+	familyKey = strings.TrimSpace(familyKey)
+	if taskID <= 0 || familyKey == "" {
+		return 0, 0, nil
+	}
+	rows, err := tx.Query(`SELECT id FROM findings
+WHERE task_id=$1 AND family_key=$2
+  AND COALESCE(dup_state,'') <> 'merged'
+  AND status NOT IN ('false_positive','ignored')
+ORDER BY id DESC`, taskID, familyKey)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return 0, 0, err
+		}
+		if latestID == 0 {
+			latestID = id
+		}
+		count++
+	}
+	return latestID, count, rows.Err()
+}
+
+// CheckFindingFamilyQuotaTx 判断在 maxFindingsPerFamily 限制下是否还能新建一条该族 finding。
+// maxFindingsPerFamily <= 0 或 familyKey 为空时不限制。返回 (允许, 已有最新 id, 已有数量)。
+func CheckFindingFamilyQuotaTx(tx *sql.Tx, taskID int64, familyKey string, maxFindingsPerFamily int) (allowed bool, existingID int64, count int, err error) {
+	if maxFindingsPerFamily <= 0 || strings.TrimSpace(familyKey) == "" || taskID <= 0 {
+		return true, 0, 0, nil
+	}
+	existingID, count, err = FamilyFindingsTx(tx, taskID, familyKey)
+	if err != nil {
+		return false, 0, 0, err
+	}
+	return count < maxFindingsPerFamily, existingID, count, nil
+}
+
+// FormatFindingFamilyQuotaRejection 构造新建 finding 被族配额拒绝时的文案（含替代做法）。
+func FormatFindingFamilyQuotaRejection(existingID int64, familyKey string, maxFindings, count int) string {
+	if existingID > 0 {
+		return fmt.Sprintf("family_quota: 同任务同族 %q 已有 %d 个漏洞（最新 finding #%d），已达 max_findings_per_family=%d 上限；请改用 append_finding_instance 追加实例或合并到已有漏洞，确需放开请在系统设置调大该上限（0=不限）", familyKey, count, existingID, maxFindings)
+	}
+	return fmt.Sprintf("family_quota: 同任务同族 %q 已有 %d 个漏洞，已达 max_findings_per_family=%d 上限；请改用 append_finding_instance 追加实例或合并到已有漏洞，确需放开请在系统设置调大该上限（0=不限）", familyKey, count, maxFindings)
+}
+
 // WithFamilyQuotaLock 用 advisory xact lock 串行化同一 exploration 同一 family_key 的
 // 「检查配额 → 创建意图」临界区，避免并发 add_intent 同时通过检查而超出配额。
 // 锁由独立事务持有到 fn 结束（fn 内部走连接池的写入在锁释放前提交），familyKey 为空直接执行。
@@ -146,11 +231,15 @@ GROUP BY family_key`, s.expID)
 	}
 	for key, st := range out {
 		var n int
-		// family_key 可以是 root_cause_sig 全量或短哈希前缀。
+		// finding 侧族键优先用 findings.family_key（方案 A 写入）；旧数据 family_key 为空时
+		// 回退到 root_cause_sig 前缀近似（family_key 可以是 root_cause_sig 全量或短哈希前缀）。
 		err := s.db.QueryRow(`SELECT count(*) FROM findings f
 JOIN exploration_nodes n ON n.id=f.node_id
-WHERE n.exploration_id=$1 AND f.root_cause_sig <> ''
-  AND (f.root_cause_sig=$2 OR f.root_cause_sig LIKE $3 ESCAPE '\')`, s.expID, key, escapeLike(key)+"%").Scan(&n)
+WHERE n.exploration_id=$1
+  AND COALESCE(f.dup_state,'') <> 'merged'
+  AND f.status NOT IN ('false_positive','ignored')
+  AND (f.family_key=$2 OR (f.family_key='' AND f.root_cause_sig <> ''
+       AND (f.root_cause_sig=$2 OR f.root_cause_sig LIKE $3 ESCAPE '\')))`, s.expID, key, escapeLike(key)+"%").Scan(&n)
 		if err != nil && err != sql.ErrNoRows {
 			return nil, err
 		}

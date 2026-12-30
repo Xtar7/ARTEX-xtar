@@ -350,6 +350,45 @@ type RecordedFinding struct {
 	Hint              string `json:"hint,omitempty"`
 	RootCauseSig      string `json:"root_cause_sig,omitempty"`
 	NormPath          string `json:"norm_path,omitempty"`
+	FamilyKey         string `json:"family_key,omitempty"`
+}
+
+// mergeFindingAssetsTx 把 add 中的资产 id 去重并入 findings.asset_ids（同事务，行锁）。
+func mergeFindingAssetsTx(tx *sql.Tx, findingID int64, add []int64) error {
+	if len(add) == 0 {
+		return nil
+	}
+	var raw []byte
+	if err := tx.QueryRow(`SELECT asset_ids FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrFindingNotFound
+		}
+		return err
+	}
+	var assets []int64
+	_ = json.Unmarshal(raw, &assets)
+	seen := make(map[int64]bool, len(assets)+len(add))
+	merged := make([]int64, 0, len(assets)+len(add))
+	for _, a := range assets {
+		if a > 0 && !seen[a] {
+			seen[a] = true
+			merged = append(merged, a)
+		}
+	}
+	changed := false
+	for _, a := range add {
+		if a > 0 && !seen[a] {
+			seen[a] = true
+			merged = append(merged, a)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	out, _ := json.Marshal(merged)
+	_, err := tx.Exec(`UPDATE findings SET asset_ids=$2 WHERE id=$1`, findingID, string(out))
+	return err
 }
 
 // ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
@@ -395,6 +434,10 @@ ORDER BY id DESC LIMIT 1`, in.TaskID, sig).Scan(&existingID, &existingNodeID)
 			if err != nil {
 				return nil, err
 			}
+			// 重复上报也可能命中新资产：把本次 asset_ids 去重并入已有 finding（同事务）。
+			if err := mergeFindingAssetsTx(tx, existingID, in.AssetIDs); err != nil {
+				return nil, err
+			}
 			if err := AddFindingTrafficTx(tx, existingID, prepared); err != nil {
 				return nil, err
 			}
@@ -419,8 +462,30 @@ ORDER BY id DESC LIMIT 1`, in.TaskID, sig).Scan(&existingID, &existingNodeID)
 		}
 	}
 
+	// 族配额（方案 A：max_findings_per_family 生效）：查重未命中、即将新建 finding 时，
+	// 按「同任务同族」统计未合并、非误报/忽略的 finding 数，达到上限则拒绝新建；
+	// force_new 同样受约束（否则等于留了一个绕过口子），需要突破时调大设置里的上限。
+	familyKey := ""
+	if in.TaskID > 0 {
+		key, err := FindingFamilyKeyTx(tx, in.IntentID, in.ExplorationID, in.RootCause)
+		if err != nil {
+			return nil, err
+		}
+		familyKey = key
+		if familyKey != "" {
+			quota := familyQuotaConfigTx(tx)
+			allowed, existingID, count, err := CheckFindingFamilyQuotaTx(tx, in.TaskID, familyKey, quota.MaxFindingsPerFamily)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				return nil, errors.New(FormatFindingFamilyQuotaRejection(existingID, familyKey, quota.MaxFindingsPerFamily, count))
+			}
+		}
+	}
+
 	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
-	out := &RecordedFinding{RootCauseSig: sig, NormPath: normPath}
+	out := &RecordedFinding{RootCauseSig: sig, NormPath: normPath, FamilyKey: familyKey}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
 		return nil, err
@@ -440,8 +505,8 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,root_cause_sig,norm_path)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), sig, normPath).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,root_cause_sig,norm_path,family_key)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), sig, normPath, familyKey).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」
@@ -475,11 +540,6 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, o
 func (s *ExplorationStore) RecordFinding(ctx context.Context, in RecordFindingInput) (out *RecordedFinding, err error) {
 	in.ExplorationID = s.expID
 	err = s.db.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = RecordFindingTx(ctx, tx, in, nil); return e })
-	return
-}
-
-func (d *DB) FindingIDByNodeID(nodeID int64) (id int64, err error) {
-	err = d.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id)
 	return
 }
 

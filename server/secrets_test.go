@@ -327,6 +327,12 @@ func TestSecretServiceUseStrict(t *testing.T) {
 	if redirectedHits != 0 || rres.Status != http.StatusFound {
 		t.Fatalf("use_secret must not follow redirects: hits=%d status=%d", redirectedHits, rres.Status)
 	}
+	if rres.VerifyStatus != "used_failed" || !strings.Contains(rres.Error, "重定向") {
+		t.Fatalf("3xx must not be counted as used_ok: %+v", rres)
+	}
+	if got, err := m.pg.GetSecret(context.Background(), task.ID, sec.ID); err != nil || got.VerifyStatus != "used_failed" {
+		t.Fatalf("verify_status after redirect: %+v %v", got, err)
+	}
 }
 
 // TestSecretKeySettingsAPI 验证系统设置页的密钥管理：页面生成/重置密钥、轮换时迁移已有凭据、

@@ -39,6 +39,7 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+  export_plaintext?: boolean; // 任务级「漏洞详情复制/下载包含明文凭据」开关(默认关)
   run_window?: TaskRunWindow | null; // 运行时段(定时任务);缺省=不限时段,任务随时可跑
   window_paused?: boolean; // 当前暂停是否由运行时段触发
   window_active?: boolean; // 此刻是否在时段内(未配置时段时恒为 true)
@@ -533,6 +534,7 @@ export interface Finding {
   dup_state?: "" | "candidate" | "merged";
   instances_count?: number;
   instances?: FindingInstance[];
+  export_plaintext?: boolean; // 所属任务是否开启「复制/下载包含明文凭据」
   id: string;
   finding_id?: string; // 独立 findings 表的行 id,状态更新的句柄(任务内旧节点可能缺失)
   vulnclass: string;
@@ -1015,6 +1017,9 @@ export interface SecretKeyStatus {
   preview: string;
   secret_count: number;
   migrated?: number;
+  discarded?: number;
+  corrupted?: boolean; // settings 里的密钥格式非法或无法解密已有凭据
+  error?: string;
 }
 
 // ---- 漏洞 IM 推送 ----
@@ -1703,5 +1708,7 @@ export interface SecretReveal {
   action: "reveal" | "use" | string;
   detail?: string;
   actor: string;
+  // 凭据已删除（审计留存，label 为删除前快照）
+  secret_deleted?: boolean;
   at: string;
 }

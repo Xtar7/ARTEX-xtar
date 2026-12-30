@@ -322,8 +322,15 @@ VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,created_at`,
 	return &it, nil
 }
 
+// findingMergeMeta 记录一次合并的可回溯信息，供 SplitFinding 还原目标资产列表。
+type findingMergeMeta struct {
+	Into           int64   `json:"into"`
+	TargetAssetIDs []int64 `json:"target_asset_ids"`
+}
+
 // MergeFinding 把 childID 合并进 intoID（人工操作）：child 标记 dup_of/dup_state='merged'，
-// 其实例迁到 into，资产 id 并入 into。子行保留（不删除），作为合并记录。
+// 其实例迁到 into（保留来源标记以便拆分还原），资产 id 并入 into，并记录合并前的目标资产快照。
+// 子行保留（不删除），作为合并记录。不支持链式合并（child 已是其他漏洞的目标时拒绝）。
 func (d *DB) MergeFinding(ctx context.Context, childID, intoID int64) (*DBFinding, error) {
 	if childID == intoID {
 		return nil, errors.New("不能把漏洞合并到自身")
@@ -335,11 +342,11 @@ func (d *DB) MergeFinding(ctx context.Context, childID, intoID int64) (*DBFindin
 	defer tx.Rollback()
 
 	type row struct {
-		taskID    sql.NullInt64
-		dupOf     sql.NullInt64
-		dupState  string
-		assetRaw  []byte
-		normPath  string
+		taskID   sql.NullInt64
+		dupOf    sql.NullInt64
+		dupState string
+		assetRaw []byte
+		normPath string
 	}
 	load := func(id int64) (*row, error) {
 		r := &row{}
@@ -361,41 +368,70 @@ func (d *DB) MergeFinding(ctx context.Context, childID, intoID int64) (*DBFindin
 	if child.taskID.Valid != into.taskID.Valid || (child.taskID.Valid && child.taskID.Int64 != into.taskID.Int64) {
 		return nil, errors.New("只能合并同一任务内的漏洞")
 	}
-	if into.dupState == "merged" {
+	// 已合并的 child 不能再次合并：否则会覆盖第一次合并的来源标记，拆分无法还原。
+	if child.dupState == "merged" || child.dupOf.Valid {
+		return nil, errors.New("该漏洞已合并到其他漏洞，不能重复合并；如需改并请先拆分")
+	}
+	if into.dupState == "merged" || into.dupOf.Valid {
 		return nil, errors.New("目标漏洞本身已合并到其他漏洞，不能再作为合并目标")
 	}
-	if into.dupOf.Valid && into.dupOf.Int64 == childID {
-		return nil, errors.New("合并会形成环")
-	}
-	if _, err := tx.Exec(`UPDATE findings SET dup_of=$2, dup_state='merged' WHERE id=$1`, childID, intoID); err != nil {
+	// 不支持链式合并：child 若已是其他已合并漏洞的目标，先拆分其子项再合并。
+	var childHasChildren bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM findings WHERE dup_of=$1 AND dup_state='merged')`, childID).Scan(&childHasChildren); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(`UPDATE finding_instances SET finding_id=$2 WHERE finding_id=$1`, childID, intoID); err != nil {
-		return nil, err
+	if childHasChildren {
+		return nil, errors.New("该漏洞下还有已合并的子漏洞，不支持链式合并；请先拆分其子漏洞")
 	}
-	// 子行自身作为一条实例并入目标（保留其归一化路由作为 endpoint）。
-	if child.taskID.Valid {
-		var childAssets []int64
-		_ = json.Unmarshal(child.assetRaw, &childAssets)
-		note := fmt.Sprintf("合并自 finding #%d", childID)
-		if _, err := insertFindingInstanceTx(tx, intoID, child.taskID.Int64, firstAssetID(childAssets), "", child.normPath, "", note); err != nil {
+	// 环检测：沿 dup_of 向上遍历，若从 into 能走回 child 则成环。
+	seen := map[int64]bool{childID: true}
+	for cur := intoID; cur > 0; {
+		if seen[cur] {
+			return nil, errors.New("合并会形成环")
+		}
+		seen[cur] = true
+		var next sql.NullInt64
+		if err := tx.QueryRow(`SELECT dup_of FROM findings WHERE id=$1`, cur).Scan(&next); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				break
+			}
 			return nil, err
 		}
+		if !next.Valid {
+			break
+		}
+		cur = next.Int64
 	}
-	// 资产 id 并集
-	var intoAssets, childAssets []int64
-	_ = json.Unmarshal(into.assetRaw, &intoAssets)
+
+	var childAssets []int64
 	_ = json.Unmarshal(child.assetRaw, &childAssets)
-	seen := map[int64]bool{}
-	merged := make([]int64, 0, len(intoAssets)+len(childAssets))
-	for _, a := range append(intoAssets, childAssets...) {
-		if a > 0 && !seen[a] {
-			seen[a] = true
-			merged = append(merged, a)
+	var intoAssets []int64
+	_ = json.Unmarshal(into.assetRaw, &intoAssets)
+	metaRaw, _ := json.Marshal(findingMergeMeta{Into: intoID, TargetAssetIDs: intoAssets})
+	if _, err := tx.Exec(`UPDATE findings SET dup_of=$2, dup_state='merged', merge_meta=$3::jsonb WHERE id=$1`,
+		childID, intoID, string(metaRaw)); err != nil {
+		return nil, err
+	}
+	// 仅迁移 child 的原生实例（merged_from=0），打上来源标记；拆分时按标记迁回。
+	if _, err := tx.Exec(`UPDATE finding_instances SET finding_id=$2, merged_from=$1, merge_marker=false
+WHERE finding_id=$1 AND merged_from=0`, childID, intoID); err != nil {
+		return nil, err
+	}
+	// 子行自身作为一条「合并记录」实例并入目标（保留其归一化路由作为 endpoint），拆分时移除。
+	if child.taskID.Valid {
+		note := fmt.Sprintf("合并自 finding #%d", childID)
+		markerID, err := insertFindingInstanceTx(tx, intoID, child.taskID.Int64, firstAssetID(childAssets), "", child.normPath, "", note)
+		if err != nil {
+			return nil, err
+		}
+		if markerID > 0 {
+			if _, err := tx.Exec(`UPDATE finding_instances SET merged_from=$2, merge_marker=true WHERE id=$1`, markerID, childID); err != nil {
+				return nil, err
+			}
 		}
 	}
-	raw, _ := json.Marshal(merged)
-	if _, err := tx.Exec(`UPDATE findings SET asset_ids=$2 WHERE id=$1`, intoID, string(raw)); err != nil {
+	// 资产 id 并集（去重）
+	if err := mergeFindingAssetsTx(tx, intoID, childAssets); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -405,6 +441,8 @@ func (d *DB) MergeFinding(ctx context.Context, childID, intoID int64) (*DBFindin
 }
 
 // SplitFinding 把已合并/候选重复的 finding 拆回独立漏洞（清空 dup_of/dup_state）。
+// 对已合并项（dup_state='merged'）同时还原：迁回的实例、移除目标上的「合并自」记录实例、
+// 恢复目标资产列表（只移除本次合并新增且目标现有实例不再引用的资产）。
 func (d *DB) SplitFinding(ctx context.Context, findingID int64) (*DBFinding, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -412,7 +450,10 @@ func (d *DB) SplitFinding(ctx context.Context, findingID int64) (*DBFinding, err
 	}
 	defer tx.Rollback()
 	var state string
-	err = tx.QueryRow(`SELECT COALESCE(dup_state,'') FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&state)
+	var dupOf sql.NullInt64
+	var metaRaw, assetRaw []byte
+	err = tx.QueryRow(`SELECT COALESCE(dup_state,''), dup_of, merge_meta, asset_ids FROM findings WHERE id=$1 FOR UPDATE`, findingID).
+		Scan(&state, &dupOf, &metaRaw, &assetRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrFindingNotFound
 	}
@@ -422,13 +463,116 @@ func (d *DB) SplitFinding(ctx context.Context, findingID int64) (*DBFinding, err
 	if state == "" {
 		return nil, errors.New("该漏洞不是重复候选/已合并子项，无需拆分")
 	}
-	if _, err := tx.Exec(`UPDATE findings SET dup_of=NULL, dup_state='' WHERE id=$1`, findingID); err != nil {
+	if state == "merged" {
+		if err := restoreMergedChildTx(tx, findingID, dupOf, metaRaw, assetRaw); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE findings SET dup_of=NULL, dup_state='', merge_meta='{}'::jsonb WHERE id=$1`, findingID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return d.GetFinding(findingID)
+}
+
+// restoreMergedChildTx 在拆分已合并子项时还原目标上的实例与资产（需在事务内调用）。
+func restoreMergedChildTx(tx *sql.Tx, childID int64, dupOf sql.NullInt64, metaRaw, assetRaw []byte) error {
+	if !dupOf.Valid || dupOf.Int64 <= 0 {
+		return nil
+	}
+	intoID := dupOf.Int64
+	var intoExists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1)`, intoID).Scan(&intoExists); err != nil {
+		return err
+	}
+	if !intoExists {
+		return nil
+	}
+	// 1) 合并时迁入目标的原生实例迁回 child。
+	if _, err := tx.Exec(`UPDATE finding_instances SET finding_id=$1, merged_from=0, merge_marker=false
+WHERE finding_id=$2 AND merged_from=$1 AND merge_marker=false`, childID, intoID); err != nil {
+		return err
+	}
+	// 2) 移除合并时为目标插入的「合并自 finding #N」记录实例。
+	if _, err := tx.Exec(`DELETE FROM finding_instances WHERE finding_id=$2 AND merged_from=$1 AND merge_marker=true`, childID, intoID); err != nil {
+		return err
+	}
+	// 3) 恢复目标资产列表。旧数据没有快照（meta 为空/into 不匹配）时保持目标资产不动，避免误删。
+	var meta findingMergeMeta
+	if len(metaRaw) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(metaRaw, &meta); err != nil || meta.Into != intoID {
+		return nil
+	}
+	var childAssets []int64
+	_ = json.Unmarshal(assetRaw, &childAssets)
+	before := map[int64]bool{}
+	for _, a := range meta.TargetAssetIDs {
+		if a > 0 {
+			before[a] = true
+		}
+	}
+	childSet := map[int64]bool{}
+	for _, a := range childAssets {
+		if a > 0 {
+			childSet[a] = true
+		}
+	}
+	// 目标现有实例引用的资产（可能来自合并后的重复上报/人工追加），这些必须保留。
+	referenced := map[int64]bool{}
+	rows, err := tx.Query(`SELECT DISTINCT asset_id FROM finding_instances WHERE finding_id=$1 AND asset_id IS NOT NULL`, intoID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var a int64
+		if err := rows.Scan(&a); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if a > 0 {
+			referenced[a] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	var currentRaw []byte
+	if err := tx.QueryRow(`SELECT asset_ids FROM findings WHERE id=$1 FOR UPDATE`, intoID).Scan(&currentRaw); err != nil {
+		return err
+	}
+	var current []int64
+	_ = json.Unmarshal(currentRaw, &current)
+	out := make([]int64, 0, len(current))
+	seen := map[int64]bool{}
+	for _, a := range current {
+		if a <= 0 || seen[a] {
+			continue
+		}
+		// 本次合并带入、目标原本没有、且目标现有实例也不再引用 → 归还 child。
+		if childSet[a] && !before[a] && !referenced[a] {
+			continue
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	for a := range referenced {
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	raw, _ := json.Marshal(out)
+	if _, err := tx.Exec(`UPDATE findings SET asset_ids=$2 WHERE id=$1`, intoID, string(raw)); err != nil {
+		return err
+	}
+	return nil
 }
 
 // AppendFindingInstance 是工具层入口：自动解析任务 id 后写 finding_instances。

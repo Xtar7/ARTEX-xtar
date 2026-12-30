@@ -61,6 +61,7 @@ type TaskDTO struct {
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs         []int64            `json:"company_ids"`
 	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
+	ExportPlaintext    bool               `json:"export_plaintext"` // 漏洞详情复制/下载包含明文凭据开关(任务级,默认关)
 	// 运行时段(定时任务)。RunWindow 为空 = 不限时段，此时 Active 恒为 true。
 	RunWindow    *RunWindow `json:"run_window,omitempty"`
 	WindowPaused bool       `json:"window_paused,omitempty"`
@@ -148,6 +149,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:      sourceIDs,
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
+		ExportPlaintext:    lifecycle.ExportPlaintext,
 		RunWindow:          lifecycle.RunWindow,
 		WindowPaused:       lifecycle.WindowPaused,
 		WindowActive:       windowActive,
@@ -327,12 +329,15 @@ type FindingDTO struct {
 	ReportStale           bool                       `json:"report_stale"`
 	TrafficBindings       []db.FindingTrafficBinding `json:"traffic_bindings,omitempty"`
 	// 查重/实例（docs/spec-dedupe-family-secrets.md §1.5）
-	RootCauseSig   string                `json:"root_cause_sig,omitempty"`
-	NormPath       string                `json:"norm_path,omitempty"`
-	DupOf          string                `json:"dup_of,omitempty"`
-	DupState       string                `json:"dup_state,omitempty"`
-	InstancesCount int                   `json:"instances_count,omitempty"`
-	Instances      []db.FindingInstance  `json:"instances,omitempty"`
+	RootCauseSig   string               `json:"root_cause_sig,omitempty"`
+	NormPath       string               `json:"norm_path,omitempty"`
+	DupOf          string               `json:"dup_of,omitempty"`
+	DupState       string               `json:"dup_state,omitempty"`
+	InstancesCount int                  `json:"instances_count,omitempty"`
+	Instances      []db.FindingInstance `json:"instances,omitempty"`
+	// ExportPlaintext 是所属任务的明文导出开关；仅详情接口返回，前端据此决定复制/下载时
+	// 是否向服务端换取展开后的明文（显示层仍为脱敏/占位）。
+	ExportPlaintext bool `json:"export_plaintext,omitempty"`
 
 	ID        string `json:"id"`
 	FindingID string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates

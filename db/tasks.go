@@ -50,6 +50,10 @@ type Task struct {
 	// list_untested_assets、态势里不注入 coverage 块(scope 字段仍保留)。company 关联
 	// (task_scope kind=company)与此开关无关，永不受影响。见 db/task_scope.go。
 	CoverageEnabled bool `json:"coverage_enabled"`
+	// ExportPlaintext 是任务级「漏洞详情复制/下载包含明文凭据」开关（默认 false）。
+	// 开启后，本任务漏洞详情页复制/下载摘要、证据、详细报告时由服务端展开 secret_ref:#id；
+	// 页面显示仍为脱敏/占位，不把明文落库或下发给模型。
+	ExportPlaintext bool `json:"export_plaintext"`
 	// RunWindow 是运行时段(定时任务)的原始 JSON;nil=不限时段。解析与判定在 server 层。
 	RunWindow json.RawMessage `json:"run_window,omitempty"`
 	// WindowPaused 表示当前暂停是否由运行时段触发;只有 true 时窗口开始才会自动恢复。
@@ -353,12 +357,12 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, run_window, COALESCE(window_paused,false)`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(export_plaintext,false), first_run_at, deadline_at, run_window, COALESCE(window_paused,false)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
 	var runWindow []byte
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &runWindow, &t.WindowPaused); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.ExportPlaintext, &t.FirstRunAt, &t.DeadlineAt, &runWindow, &t.WindowPaused); err != nil {
 		return nil, err
 	}
 	if len(runWindow) > 0 {
@@ -471,6 +475,30 @@ func (d *DB) GetTask(id int64) (*Task, error) {
 		return nil, err
 	}
 	return t, nil
+}
+
+// SetTaskExportPlaintext 设置任务级「漏洞详情复制/下载包含明文凭据」开关。
+// 任务不存在或已删除时返回 sql.ErrNoRows。
+func (d *DB) SetTaskExportPlaintext(id int64, enabled bool) error {
+	res, err := d.Exec(`UPDATE tasks SET export_plaintext=$2 WHERE id=$1 AND deleted_at IS NULL`, id, enabled)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// TaskExportPlaintext 返回任务级明文导出开关；任务不存在/已删除返回 sql.ErrNoRows。
+func (d *DB) TaskExportPlaintext(id int64) (bool, error) {
+	var enabled bool
+	err := d.QueryRow(`SELECT COALESCE(export_plaintext,false) FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id).Scan(&enabled)
+	return enabled, err
 }
 
 // SetPaused persists a task's paused flag.

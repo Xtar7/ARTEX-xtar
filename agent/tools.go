@@ -8,9 +8,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Xtar7/ARTEX-xtar/db"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Xtar7/ARTEX-xtar/db"
 )
 
 // compactIntents distills intents to {id, summary, state, asset_ids, parents,
@@ -1158,12 +1158,12 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
 		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
-			"summary":    str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
-			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
-			"priority":   intp("优先级 0-10，默认5"),
-			"family_key": str("可选：漏洞族标识（根因签名或 root_cause_sig 短哈希）。同族同时只允许 1 条 open/running 意图（软配额，可配置）；省略时从 summary 的「同族:」行首项自动提取，提取不到则不限额。"),
+			"intents":         map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"summary":         str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
+			"asset_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
+			"parent_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
+			"priority":        intp("优先级 0-10，默认5"),
+			"family_key":      str("可选：漏洞族标识（根因签名或 root_cause_sig 短哈希）。同族同时只允许 1 条 open/running 意图（软配额，可配置）；省略时从 summary 的「同族:」行首项自动提取，提取不到则不限额。"),
 			"override_reason": str("可选：同族已有 active 意图时仍需扩测的理由；带上即放行并写入 intent meta（approver=planner）。"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1285,7 +1285,7 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。可选传 root_cause / endpoint / param 用于服务端同族查重：命中同族时不新建 finding（返回 duplicate=true），只追加实例。", obj(map[string]any{
+	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。可选传 root_cause / endpoint / param 用于服务端同族查重：命中同族时不新建 finding（返回 duplicate=true），只追加实例。同任务同族 finding 达到 family_quota.max_findings_per_family 上限时新建会被拒绝，此时改用 append_finding_instance 追加实例。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
@@ -1345,6 +1345,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if recorded.Traffic == nil {
 			recorded.Traffic = &db.FindingTraffic{FindingID: recorded.FindingID, Bindings: []db.FindingTrafficBinding{}}
 		}
+		// 返回给模型的回执不携带原始请求/响应头（可能含 Cookie/Authorization 等敏感信息）；
+		// 新建与重复上报两条路径统一剥离，证据正文仍完整保存在库里。
+		for i := range recorded.Traffic.Bindings {
+			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
+			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
+		}
 		duplicate := recorded.Duplicate
 		if duplicate {
 			// 同族重复：不新建 finding、不唤醒 planner、不计入新漏洞数；返回明确指令。
@@ -1368,10 +1374,6 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		t.writes.Findings++
 		// Keep the first line's node-ID contract for existing reporter triggers.
-		for i := range recorded.Traffic.Bindings {
-			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
-			recorded.Traffic.Bindings[i].Snapshot.RespHead = ""
-		}
 		result := struct {
 			*db.RecordedFinding
 			EvidenceStatus string `json:"evidence_status"`
@@ -2166,7 +2168,7 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 // PlannerTools is the read + intent-generation + goal-judgement tool set.
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.graphOverview(), 		t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),

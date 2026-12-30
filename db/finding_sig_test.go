@@ -73,7 +73,7 @@ func TestRecordFindingDedupe(t *testing.T) {
 
 	first, err := es.RecordFinding(ctx, RecordFindingInput{
 		TaskID: tk.ID, VulnClass: "IDOR", Name: "附件越权", Severity: "high",
-		Summary: "attachment idor", Evidence: "poc", Worker: "w",
+		Summary: "attachment idor", Evidence: "poc", Worker: "w", AssetIDs: []int64{22},
 		RootCause: "idor-attachment", Endpoint: "GET https://api-passport-us.example.com/v5/user/pwd/findByEmail", Param: "id",
 	})
 	if err != nil {
@@ -82,10 +82,10 @@ func TestRecordFindingDedupe(t *testing.T) {
 	if first.Duplicate || first.FindingID <= 0 || first.RootCauseSig == "" {
 		t.Fatalf("first record should create finding: %+v", first)
 	}
-	// 同签名第二次（不同区域 host）→ duplicate、不新增 finding、实例 +1
+	// 同签名第二次（不同区域 host）→ duplicate、不新增 finding、实例 +1，且新资产并入已有 finding
 	second, err := es.RecordFinding(ctx, RecordFindingInput{
 		TaskID: tk.ID, VulnClass: "IDOR", Name: "附件越权(欧区)", Severity: "high",
-		Summary: "attachment idor eu", Evidence: "poc2", Worker: "w",
+		Summary: "attachment idor eu", Evidence: "poc2", Worker: "w", AssetIDs: []int64{11},
 		RootCause: "idor-attachment", Endpoint: "GET https://api-passport-eu.example.com/v5/user/pwd/findByEmail", Param: "id",
 	})
 	if err != nil {
@@ -93,6 +93,17 @@ func TestRecordFindingDedupe(t *testing.T) {
 	}
 	if !second.Duplicate || second.FindingID != first.FindingID || second.ExistingFindingID != first.FindingID || second.InstanceID <= 0 {
 		t.Fatalf("second record should be duplicate: %+v", second)
+	}
+	if f, err := d.GetFinding(first.FindingID); err != nil {
+		t.Fatal(err)
+	} else {
+		got := map[int64]bool{}
+		for _, a := range f.AssetIDs {
+			got[a] = true
+		}
+		if !got[22] || !got[11] {
+			t.Fatalf("duplicate report should merge new assets into existing finding: %v", f.AssetIDs)
+		}
 	}
 	instances, err := d.ListFindingInstances(ctx, first.FindingID)
 	if err != nil {
@@ -158,5 +169,120 @@ func TestRecordFindingDedupe(t *testing.T) {
 	defer d.DeleteTask(otherTask.ID)
 	if _, err := d.AppendFindingInstance(ctx, otherTask.ID, first.FindingID, "", "", "", 0, "cross"); err == nil {
 		t.Fatal("cross-task append instance should fail")
+	}
+}
+
+// TestFindingMergeSplit 验证合并可回溯：拆分后实例迁回、合并记录实例移除、目标资产还原；
+// 并拒绝重复合并与链式合并。
+func TestFindingMergeSplit(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	tk, err := d.CreateTask("合并拆分测试", "目标", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tk.ID)
+	es := d.Exploration(tk.ExplorationID)
+	ctx := context.Background()
+
+	mk := func(endpoint string, assets []int64, rc string) *RecordedFinding {
+		t.Helper()
+		out, err := es.RecordFinding(ctx, RecordFindingInput{
+			TaskID: tk.ID, VulnClass: "IDOR", Name: "合并测试", Severity: "high",
+			Summary: "merge test", Evidence: "poc", Worker: "w", AssetIDs: assets,
+			RootCause: rc, Endpoint: endpoint, ForceNew: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	f1 := mk("GET https://a.example.com/v5/alpha", []int64{101}, "rc-alpha")
+	f2 := mk("GET https://b.example.com/v5/beta", []int64{202}, "rc-beta")
+	f3 := mk("GET https://c.example.com/v5/gamma", []int64{303}, "rc-gamma")
+	// f2 额外一条实例（带资产 202）
+	if _, err := d.AppendFindingInstance(ctx, tk.ID, f2.FindingID, "b.example.com", "GET /v5/beta", "id", 202, "extra"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 合并 f2 -> f1
+	target, err := d.MergeFinding(ctx, f2.FindingID, f1.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasAsset := func(f *DBFinding, id int64) bool {
+		for _, a := range f.AssetIDs {
+			if a == id {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasAsset(target, 101) || !hasAsset(target, 202) {
+		t.Fatalf("merged target assets: %v", target.AssetIDs)
+	}
+	intoInsts, err := d.ListFindingInstances(ctx, f1.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// f1 原生 1 + f2 的 2 条 + 合并记录 1 = 4
+	if len(intoInsts) != 4 {
+		t.Fatalf("target instances after merge: want 4, got %d", len(intoInsts))
+	}
+	// 已合并的 child 不能再次合并
+	if _, err := d.MergeFinding(ctx, f2.FindingID, f3.FindingID); err == nil {
+		t.Fatal("merging an already-merged finding should fail")
+	}
+	// 不能把含已合并子项的 finding 作为 child 再合并（拒绝链式合并）
+	if _, err := d.MergeFinding(ctx, f1.FindingID, f3.FindingID); err == nil {
+		t.Fatal("chained merge should be rejected")
+	}
+	// 不能合并到已合并的 finding
+	if _, err := d.MergeFinding(ctx, f3.FindingID, f2.FindingID); err == nil {
+		t.Fatal("merging into a merged finding should fail")
+	}
+
+	// 拆分 f2：实例迁回、目标上的合并记录实例移除、目标资产还原
+	restored, err := d.SplitFinding(ctx, f2.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.DupState != "" || restored.DupOf != nil {
+		t.Fatalf("split flags not cleared: %+v", restored)
+	}
+	childInsts, err := d.ListFindingInstances(ctx, f2.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(childInsts) != 2 {
+		t.Fatalf("child instances after split: want 2, got %d", len(childInsts))
+	}
+	intoInsts, err = d.ListFindingInstances(ctx, f1.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(intoInsts) != 1 {
+		t.Fatalf("target instances after split: want 1, got %d", len(intoInsts))
+	}
+	f1After, err := d.GetFinding(f1.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f1After.AssetIDs) != 1 || f1After.AssetIDs[0] != 101 {
+		t.Fatalf("target assets not restored: %v", f1After.AssetIDs)
+	}
+	f2After, err := d.GetFinding(f2.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f2After.AssetIDs) != 1 || f2After.AssetIDs[0] != 202 {
+		t.Fatalf("child assets changed unexpectedly: %v", f2After.AssetIDs)
+	}
+	// 拆分后可重新合并
+	if _, err := d.MergeFinding(ctx, f2.FindingID, f1.FindingID); err != nil {
+		t.Fatalf("re-merge after split should work: %v", err)
 	}
 }

@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -93,9 +94,9 @@ export default function SystemSettingsPage() {
   const [pyInterp, setPyInterp] = React.useState("");
   const [workers, setWorkers] = React.useState("3");
   const [savingWorkers, setSavingWorkers] = React.useState(false);
-  // 漏洞族软配额：同族 active 意图上限 / finding 上限，0 = 不限制。
+  // 漏洞族软配额：同族 active 意图上限 / finding 上限，0 = 不限制（finding 上限默认 0）。
   const [familyMaxOpen, setFamilyMaxOpen] = React.useState("1");
-  const [familyMaxFindings, setFamilyMaxFindings] = React.useState("1");
+  const [familyMaxFindings, setFamilyMaxFindings] = React.useState("0");
   const [savingFamilyQuota, setSavingFamilyQuota] = React.useState(false);
   // 凭据库密钥（仅系统设置页管理，存数据库 settings.secret_key）。
   const [secretKey, setSecretKey] = React.useState<SecretKeyStatus | null>(null);
@@ -103,6 +104,7 @@ export default function SystemSettingsPage() {
   const [showSecretKey, setShowSecretKey] = React.useState(false);
   const [savingSecretKey, setSavingSecretKey] = React.useState(false);
   const [resetKeyOpen, setResetKeyOpen] = React.useState(false);
+  const [discardKeyOpen, setDiscardKeyOpen] = React.useState(false);
   // 操作约束注入范围(默认都开)。
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
@@ -123,7 +125,7 @@ export default function SystemSettingsPage() {
     setPyInterp(s.python_interpreter ?? "");
     setWorkers(String(s.workers ?? 3));
     setFamilyMaxOpen(String(s.family_quota?.max_open_per_family ?? 1));
-    setFamilyMaxFindings(String(s.family_quota?.max_findings_per_family ?? 1));
+    setFamilyMaxFindings(String(s.family_quota?.max_findings_per_family ?? 0));
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
@@ -185,6 +187,24 @@ export default function SystemSettingsPage() {
             : "已生成并启用新密钥；请立即复制备份",
         );
         setResetKeyOpen(false);
+      })
+      .catch((e) => toast.error("重置失败：" + (e as Error).message))
+      .finally(() => setSavingSecretKey(false));
+  };
+
+  // 当前密钥损坏/无法解密存量凭据且没有备份时的强制重置：丢弃旧凭据并启用新密钥。
+  const discardAndGenerateSecretKey = () => {
+    setSavingSecretKey(true);
+    api
+      .setSecretKey({ generate: true, discard: true })
+      .then((st) => {
+        applySecretKey(
+          st,
+          st.discarded
+            ? `已丢弃 ${st.discarded} 条旧凭据并启用新密钥；请立即复制备份`
+            : "已生成并启用新密钥；请立即复制备份",
+        );
+        setDiscardKeyOpen(false);
       })
       .catch((e) => toast.error("重置失败：" + (e as Error).message))
       .finally(() => setSavingSecretKey(false));
@@ -833,9 +853,10 @@ export default function SystemSettingsPage() {
               漏洞族软配额
             </CardTitle>
             <CardDescription>
-              限制同一漏洞族（family_key / 根因签名）同时进行的意图数与 finding
-              数，避免规划者在同一根因上重复铺开。超出时 add_intent 会拒绝，规划者带 override_reason 可放行并留痕。
-              <b>0 表示不限制</b>；修改后下一轮 add_intent 立即生效。
+              限制同一漏洞族（family_key / 根因签名）同时进行的意图数与同任务 finding
+              数，避免规划者在同一根因上重复铺开。意图超限时 add_intent 会拒绝（规划者带 override_reason
+              可放行并留痕）；同族 finding 超限时新建 finding 会被拒绝，需改用追加实例或合并到已有漏洞。
+              <b>0 表示不限制</b>（finding 上限默认 0）；修改后对之后的操作立即生效。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
@@ -886,12 +907,22 @@ export default function SystemSettingsPage() {
           <CardContent className="flex flex-col gap-2">
             <Label htmlFor="secret-key" className="text-sm font-normal text-muted-foreground">
               凭据库密钥
-              {secretKey?.configured ? (
+              {secretKey?.corrupted ? (
+                <span className="ml-2 text-xs text-destructive">密钥损坏</span>
+              ) : secretKey?.configured ? (
                 <span className="ml-2 text-xs text-emerald-500">已启用</span>
               ) : (
                 <span className="ml-2 text-xs text-amber-500">未配置</span>
               )}
             </Label>
+            {secretKey?.corrupted ? (
+              <Alert variant="destructive">
+                <AlertDescription>
+                  当前保存的密钥异常：{secretKey.error || "无法解密已有凭据"}。
+                  若你备份过原始密钥，请把它粘贴到上方输入框并点「保存」恢复；若没有备份，只能丢弃现有凭据后重置密钥。
+                </AlertDescription>
+              </Alert>
+            ) : null}
             <div className="flex items-center gap-2">
               <Input
                 id="secret-key"
@@ -932,7 +963,7 @@ export default function SystemSettingsPage() {
               <Button
                 type="button"
                 variant="outline"
-                onClick={() => setResetKeyOpen(true)}
+                onClick={() => (secretKey?.corrupted ? setDiscardKeyOpen(true) : setResetKeyOpen(true))}
                 disabled={!loaded || savingSecretKey || !secretKey?.editable}
               >
                 <RefreshCwIcon className="size-4" />
@@ -984,6 +1015,26 @@ export default function SystemSettingsPage() {
           </CardContent>
         </Card>
       </div>
+
+      <AlertDialog open={discardKeyOpen} onOpenChange={setDiscardKeyOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>丢弃现有凭据并重置密钥？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {secretKey && secretKey.secret_count > 0
+                ? `当前密钥无法解密已有的 ${secretKey.secret_count} 条凭据；丢弃后这些凭据会被删除且无法恢复。将生成新的 32 字节随机密钥并立即启用，请重置后立即复制备份。`
+                : "当前没有可恢复的凭据。将生成新的 32 字节随机密钥并立即启用，请重置后立即复制备份。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={savingSecretKey}>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void discardAndGenerateSecretKey()} disabled={savingSecretKey}>
+              {savingSecretKey ? <Spinner data-icon="inline-start" /> : null}
+              丢弃并重置
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={resetKeyOpen} onOpenChange={setResetKeyOpen}>
         <AlertDialogContent>

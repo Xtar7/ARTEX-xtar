@@ -12,6 +12,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -76,11 +78,16 @@ func (d *DB) CountSecrets(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// RotateSecretKey 用新密钥重新加密全部凭据并重算 HMAC 指纹（同事务）。
-// 任一记录无法用旧密钥解密则整体回滚；已有凭据但 oldKey 为空/长度不对时返回 ErrSecretKeyMissing。
-func (d *DB) RotateSecretKey(ctx context.Context, oldKey, newKey []byte) (int, error) {
+// RotateSecretKey 用新密钥重新加密全部凭据并重算 HMAC 指纹，并在**同一事务**内把
+// settings.secret_key 更新为 settingRaw。任一记录无法用旧密钥解密则整体回滚，
+// settings 也不会变，避免出现「凭据已换新密钥、settings 仍是旧密钥」的不可恢复状态。
+// 已有凭据但 oldKey 为空/长度不对时返回 ErrSecretKeyMissing。
+func (d *DB) RotateSecretKey(ctx context.Context, oldKey, newKey []byte, settingRaw string) (int, error) {
 	if len(newKey) != 32 {
 		return 0, ErrSecretKeyBad
+	}
+	if strings.TrimSpace(settingRaw) == "" {
+		return 0, errors.New("settingRaw 不能为空")
 	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -127,6 +134,10 @@ func (d *DB) RotateSecretKey(ctx context.Context, oldKey, newKey []byte) (int, e
 		if _, uerr := tx.ExecContext(ctx, `UPDATE secrets SET value_enc=$1, value_fp=$2 WHERE id=$3`, enc, fp, r.id); uerr != nil {
 			return 0, uerr
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key, value) VALUES($1, $2)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, SecretKeySettingKey, settingRaw); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
@@ -185,28 +196,127 @@ func SecretFingerprint(key []byte, value string) string {
 	return hex.EncodeToString(mac.Sum(nil))[:16]
 }
 
-// MaskSecretValue 把明文掩码化：保留前缀与尾 4 位（短值全掩码）。
+// MaskSecretValue 把明文掩码化：长值保留前缀 2 位与尾 4 位，短值全掩码，
+// 避免 5–7 位凭据几乎原样暴露。
 func MaskSecretValue(value string) string {
 	r := []rune(value)
-	if len(r) == 0 {
+	n := len(r)
+	if n == 0 {
 		return ""
 	}
-	if len(r) <= 4 {
+	if n <= 7 {
 		return "****"
 	}
-	prefix, suffix := 2, 4
-	if len(r) < 8 {
-		prefix = 1
+	if n < 10 {
+		return string(r[:1]) + "****" + string(r[n-1:])
 	}
-	if prefix+suffix >= len(r) {
-		prefix = 1
-		suffix = len(r) - 1
-	}
-	return string(r[:prefix]) + "****" + string(r[len(r)-suffix:])
+	return string(r[:2]) + "****" + string(r[n-4:])
 }
 
 // MaskSecret 是统一掩码入口（导出/报告生成处调用）。
 func MaskSecret(value string) string { return MaskSecretValue(value) }
+
+// secretRefRe 匹配报告/证据里的凭据引用：secret_ref:#12 或 secret_ref:12。
+var secretRefRe = regexp.MustCompile(`secret_ref:#?(\d+)`)
+
+// SecretValuesForTask 在服务端内存中解密任务全部凭据（供漏洞详情导出明文时展开
+// secret_ref:#id 使用；不返回给模型、不写审计、不改变列表展示）。
+func (d *DB) SecretValuesForTask(ctx context.Context, key []byte, taskID int64) (map[int64]string, error) {
+	rows, err := d.QueryContext(ctx, `SELECT id, value_enc FROM secrets WHERE task_id=$1 ORDER BY id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var enc []byte
+		if err := rows.Scan(&id, &enc); err != nil {
+			return nil, err
+		}
+		v, derr := DecryptSecret(key, enc)
+		if derr != nil {
+			return nil, fmt.Errorf("secret #%d 无法解密：%w", id, derr)
+		}
+		out[id] = v
+	}
+	return out, rows.Err()
+}
+
+// ExpandSecretRefs 把文本中的 secret_ref:#N / secret_ref:N 替换为对应凭据明文。
+// 未匹配到的引用原样保留；返回替换后的文本与替换次数。
+func ExpandSecretRefs(text string, values map[int64]string) (string, int) {
+	if text == "" || len(values) == 0 {
+		return text, 0
+	}
+	expanded := 0
+	out := secretRefRe.ReplaceAllStringFunc(text, func(m string) string {
+		sub := secretRefRe.FindStringSubmatch(m)
+		if len(sub) != 2 {
+			return m
+		}
+		id, err := strconv.ParseInt(sub[1], 10, 64)
+		if err != nil {
+			return m
+		}
+		v, ok := values[id]
+		if !ok {
+			return m
+		}
+		expanded++
+		return v
+	})
+	return out, expanded
+}
+
+// VerifySecretKey 校验密钥能否解密全部已有凭据（系统设置页状态检查/恢复用）。
+func (d *DB) VerifySecretKey(ctx context.Context, key []byte) error {
+	if len(key) != 32 {
+		return ErrSecretKeyBad
+	}
+	rows, err := d.QueryContext(ctx, `SELECT id, value_enc FROM secrets ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var enc []byte
+		if err := rows.Scan(&id, &enc); err != nil {
+			return err
+		}
+		if _, derr := DecryptSecret(key, enc); derr != nil {
+			return fmt.Errorf("secret #%d 无法解密：%w", id, derr)
+		}
+	}
+	return rows.Err()
+}
+
+// DiscardSecretsAndSetKey 在单一事务内删除全部凭据并写入新密钥 settings.secret_key。
+// 用于当前密钥损坏且没有旧密钥备份时的强制重置：旧凭据本就无法解密，只能丢弃。
+func (d *DB) DiscardSecretsAndSetKey(ctx context.Context, settingRaw string) (int, error) {
+	if strings.TrimSpace(settingRaw) == "" {
+		return 0, errors.New("settingRaw 不能为空")
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM secrets`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key, value) VALUES($1, $2)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, SecretKeySettingKey, settingRaw); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
 
 // RedactSecrets 把文本中出现的 secret 原值替换为掩码。
 func RedactSecrets(text string, values []string) string {
@@ -248,14 +358,16 @@ type SecretInput struct {
 }
 
 // SecretReveal 是一条敏感操作审计记录（action: reveal 查看明文 | use 代发请求）。
+// 审计独立于凭据生命周期：删除凭据后记录仍保留（SecretDeleted=true，Label 为删除前快照）。
 type SecretReveal struct {
-	ID       int64     `json:"id,string"`
-	SecretID int64     `json:"secret_id,string"`
-	Label    string    `json:"label,omitempty"`
-	Action   string    `json:"action"`
-	Detail   string    `json:"detail,omitempty"`
-	Actor    string    `json:"actor"`
-	At       time.Time `json:"at"`
+	ID            int64     `json:"id,string"`
+	SecretID      int64     `json:"secret_id,string"`
+	Label         string    `json:"label,omitempty"`
+	Action        string    `json:"action"`
+	Detail        string    `json:"detail,omitempty"`
+	Actor         string    `json:"actor"`
+	SecretDeleted bool      `json:"secret_deleted,omitempty"`
+	At            time.Time `json:"at"`
 }
 
 const secretCols = `id, task_id, finding_id, asset_id, kind, label, value_fp, preview, source_ref, verify_status, last_used_at, created_at`
@@ -368,7 +480,8 @@ func (d *DB) GetSecretTaskID(ctx context.Context, id int64) (int64, error) {
 // RevealSecret 是明文唯一出口：解密 + 写 secret_reveals 审计记录。
 func (d *DB) RevealSecret(ctx context.Context, key []byte, taskID, id int64, actor string) (string, error) {
 	var enc []byte
-	err := d.QueryRowContext(ctx, `SELECT value_enc FROM secrets WHERE id=$1 AND task_id=$2`, id, taskID).Scan(&enc)
+	var label string
+	err := d.QueryRowContext(ctx, `SELECT value_enc, label FROM secrets WHERE id=$1 AND task_id=$2`, id, taskID).Scan(&enc, &label)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrSecretNotFound
 	}
@@ -382,7 +495,8 @@ func (d *DB) RevealSecret(ctx context.Context, key []byte, taskID, id int64, act
 	if strings.TrimSpace(actor) == "" {
 		actor = "admin"
 	}
-	if _, err := d.ExecContext(ctx, `INSERT INTO secret_reveals(secret_id, actor, action) VALUES($1,$2,'reveal')`, id, actor); err != nil {
+	if _, err := d.ExecContext(ctx, `INSERT INTO secret_reveals(secret_id, task_id, label, actor, action) VALUES($1,$2,$3,$4,'reveal')`,
+		id, taskID, label, actor); err != nil {
 		return "", err
 	}
 	return value, nil
@@ -394,8 +508,8 @@ func (d *DB) RecordSecretUse(ctx context.Context, taskID, id int64, actor, detai
 	if strings.TrimSpace(actor) == "" {
 		actor = "worker"
 	}
-	_, err := d.ExecContext(ctx, `INSERT INTO secret_reveals(secret_id, actor, action, detail)
-SELECT $1, $2, 'use', $3 WHERE EXISTS (SELECT 1 FROM secrets WHERE id=$1 AND task_id=$4)`,
+	_, err := d.ExecContext(ctx, `INSERT INTO secret_reveals(secret_id, task_id, label, actor, action, detail)
+SELECT id, task_id, label, $2, 'use', $3 FROM secrets WHERE id=$1 AND task_id=$4`,
 		id, actor, clipSecretDetail(detail, 500), taskID)
 	return err
 }
@@ -472,7 +586,8 @@ WHERE id=$1 AND task_id=$2`, id, taskID, l, k, v)
 	return d.GetSecret(ctx, taskID, id)
 }
 
-// DeleteSecret 删除一条 secret（secret_reveals 级联删除）。返回是否删除。
+// DeleteSecret 删除一条 secret。返回是否删除。
+// 审计记录独立留存（secret_reveals 不做级联删除，label/task_id 已在写入时快照）。
 func (d *DB) DeleteSecret(ctx context.Context, taskID, id int64) (bool, error) {
 	res, err := d.ExecContext(ctx, `DELETE FROM secrets WHERE id=$1 AND task_id=$2`, id, taskID)
 	if err != nil {
@@ -483,10 +598,12 @@ func (d *DB) DeleteSecret(ctx context.Context, taskID, id int64) (bool, error) {
 }
 
 // ListSecretReveals 返回本任务全部敏感操作审计（谁、何时、查看还是代发）。
+// LEFT JOIN 保证凭据删除后审计仍可列出；label 优先取凭据当前名称，缺失时用审计快照。
 func (d *DB) ListSecretReveals(ctx context.Context, taskID int64) ([]SecretReveal, error) {
-	rows, err := d.QueryContext(ctx, `SELECT r.id, r.secret_id, COALESCE(s.label,''), r.action, r.detail, r.actor, r.at
-FROM secret_reveals r JOIN secrets s ON s.id=r.secret_id
-WHERE s.task_id=$1 ORDER BY r.id DESC LIMIT 500`, taskID)
+	rows, err := d.QueryContext(ctx, `SELECT r.id, r.secret_id, COALESCE(s.label, r.label, ''),
+ r.action, r.detail, r.actor, (s.id IS NULL), r.at
+FROM secret_reveals r LEFT JOIN secrets s ON s.id=r.secret_id
+WHERE r.task_id=$1 OR (r.task_id IS NULL AND s.task_id=$1) ORDER BY r.id DESC LIMIT 500`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -494,7 +611,7 @@ WHERE s.task_id=$1 ORDER BY r.id DESC LIMIT 500`, taskID)
 	out := []SecretReveal{}
 	for rows.Next() {
 		var r SecretReveal
-		if err := rows.Scan(&r.ID, &r.SecretID, &r.Label, &r.Action, &r.Detail, &r.Actor, &r.At); err != nil {
+		if err := rows.Scan(&r.ID, &r.SecretID, &r.Label, &r.Action, &r.Detail, &r.Actor, &r.SecretDeleted, &r.At); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

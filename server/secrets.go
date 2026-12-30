@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,9 @@ func (s *Server) registerSecrets(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tasks/{id}/secrets", s.listTaskSecrets)
 	mux.HandleFunc("POST /api/tasks/{id}/secrets", s.createTaskSecret)
 	mux.HandleFunc("GET /api/tasks/{id}/secrets/reveals", s.listTaskSecretReveals)
+	// 任务级明文导出开关：仅控制漏洞详情页复制/下载是否展开 secret_ref:#id。
+	mux.HandleFunc("PUT /api/tasks/{id}/plaintext-export", s.setTaskPlaintextExport)
+	mux.HandleFunc("POST /api/exploration/findings/{id}/export-text", s.findingExportText)
 	mux.HandleFunc("POST /api/secrets/{id}/reveal", s.revealSecret)
 	mux.HandleFunc("PATCH /api/secrets/{id}", s.patchSecret)
 	mux.HandleFunc("DELETE /api/secrets/{id}", s.deleteSecret)
@@ -159,6 +163,111 @@ func (s *Server) listTaskSecretReveals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"reveals": reveals})
+}
+
+// setTaskPlaintextExport: PUT /api/tasks/{id}/plaintext-export body {"enabled": bool}
+// 持久化任务级「漏洞详情复制/下载包含明文凭据」开关；默认关闭，不写审计。
+func (s *Server) setTaskPlaintextExport(w http.ResponseWriter, r *http.Request) {
+	task, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if body.Enabled == nil {
+		writeErr(w, 400, "enabled 必填")
+		return
+	}
+	if err := s.m.SetTaskExportPlaintext(task.ID, *body.Enabled); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 404, "task not found")
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"enabled": *body.Enabled})
+}
+
+// findingExportText: POST /api/exploration/findings/{id}/export-text body {"field":"summary|evidence|report"}
+// 仅在所属任务开启明文导出开关时，把字段里的 secret_ref:#N 展开为凭据明文返回。
+// 页面展示接口不调用它，因此显示层仍是脱敏/占位；导出不写审计。
+func (s *Server) findingExportText(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "bad finding id")
+		return
+	}
+	var body struct {
+		Field string `json:"field"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	f, err := s.m.pg.GetFinding(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if f == nil {
+		writeErr(w, 404, "finding not found")
+		return
+	}
+	if f.TaskID == nil {
+		writeErr(w, 403, "该漏洞没有所属任务，无法使用任务级明文导出开关")
+		return
+	}
+	enabled, err := s.m.pg.TaskExportPlaintext(*f.TaskID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 404, "task not found")
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !enabled {
+		writeErr(w, 403, "该任务未开启「漏洞详情复制/下载包含明文凭据」开关")
+		return
+	}
+	var text string
+	switch body.Field {
+	case "summary":
+		text = f.Summary
+	case "evidence":
+		text = f.Evidence
+	case "report":
+		text = f.Report
+	default:
+		writeErr(w, 400, "field 必须是 summary / evidence / report")
+		return
+	}
+	s.secretKeyMu.RLock()
+	defer s.secretKeyMu.RUnlock()
+	key, _, kerr := s.m.pg.ResolveSecretKey()
+	if kerr != nil {
+		if errors.Is(kerr, db.ErrSecretKeyMissing) {
+			// 没有配置密钥就没有凭据可展开，原样返回（文本里本来也只有占位/掩码）。
+			writeJSON(w, 200, map[string]any{"text": text, "expanded": 0})
+			return
+		}
+		writeErr(w, 503, kerr.Error())
+		return
+	}
+	values, err := s.m.pg.SecretValuesForTask(r.Context(), key, *f.TaskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	expanded, n := db.ExpandSecretRefs(text, values)
+	writeJSON(w, 200, map[string]any{"text": expanded, "expanded": n})
 }
 
 func (s *Server) revealSecret(w http.ResponseWriter, r *http.Request) {
@@ -432,15 +541,28 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 	snippet := strings.ToValidUTF8(string(data), "")
 	snippet = db.RedactSecrets(snippet, []string{value})
 	res.ResponseSnippet = truncateRunes(snippet, 2000)
-	ok := resp.StatusCode >= 200 && resp.StatusCode < 400
+	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
+	redirected := resp.StatusCode >= 300 && resp.StatusCode < 400
+	auditDetail := fmt.Sprintf("%s %s → %d", method, maskedURL, resp.StatusCode)
+	if redirected {
+		auditDetail += "（重定向未跟随）"
+	}
+	_ = sv.pg.RecordSecretUse(ctx, taskID, secretID, "worker", auditDetail)
 	if err := sv.pg.MarkSecretUsed(ctx, taskID, secretID, ok); err != nil {
 		res.Error = "回执已生成，但更新 verify_status 失败：" + err.Error()
 	}
-	_ = sv.pg.RecordSecretUse(ctx, taskID, secretID, "worker", fmt.Sprintf("%s %s → %d", method, maskedURL, resp.StatusCode))
 	if ok {
 		res.VerifyStatus = "used_ok"
 	} else {
 		res.VerifyStatus = "used_failed"
+		if redirected {
+			// 3xx 不算验证成功：为避免凭据随自定义头被带到范围外的 host，重定向不会被跟随。
+			msg := fmt.Sprintf("收到 %d 重定向，为避免凭据被带到范围外 host 未跟随", resp.StatusCode)
+			if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+				msg += "（Location: " + db.RedactSecrets(loc, []string{value}) + "）；如目标确需跳转，请直接请求最终地址"
+			}
+			res.Error = msg
+		}
 	}
 	return res, nil
 }

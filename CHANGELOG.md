@@ -11,11 +11,25 @@
 - **Finding 服务端查重与同族实例**：`report_finding` 新增 `root_cause` / `endpoint` / `param` / `force_new`，服务端按根因签名指纹查重；命中同任务同族 finding 时不新建、只追加 `finding_instances` 并返回 `duplicate=true`。新增 `append_finding_instance` 工具、finding 实例/合并/拆分接口与前端「同族实例」卡片；发现页支持按 `sig` 筛选并显示同族实例/重复候选徽标。
 - **漏洞族软配额**：`add_intent` 支持 `family_key` 与 `override_reason`，同族 active 意图超限时拒绝并可带理由放行；配额与并发锁（advisory lock）保证并发下不超额；`graph_overview.family_stats` 与任务总览「漏洞族」卡片展示每族统计与冻结提示；系统设置新增配额配置。
 - **凭据库（secrets）**：AES-256-GCM 加密存储（密钥在系统设置页管理）、掩码列表、`reveal` 与 `use_secret` 使用审计；worker 新增 `list_secrets` / `store_secret` / `use_secret` 工具，`use_secret` 由服务端代发请求（`{{secret}}` 占位），只返回脱敏回执，并限制目标 host 必须是本任务已登记资产、禁止跟随重定向；`store_secret` 入参在 activity 中脱敏。任务详情新增「凭据」Tab。
+- **任务级「导出包含明文凭据」开关**：任务详情「凭据」Tab 新增开关（`tasks.export_plaintext`，默认关闭，仅对本任务生效）。开启后，本任务漏洞详情页复制摘要 / 证据 / 详细报告及下载报告时由服务端把 `secret_ref:#N` 展开为凭据明文（`POST /api/exploration/findings/{id}/export-text`），页面展示仍保持脱敏 / 占位，导出不写审计；漏洞详情页显示「复制/下载含明文」徽标。
+- **漏洞族 finding 上限（`max_findings_per_family`）真正生效**：新建 finding 时按「同任务同族」统计（族键优先继承关联意图的 `family_key`，取不到时退化为 `root_cause` 标签，存入 `findings.family_key`）；查重未命中且已达上限时拒绝新建（`force_new` 同样受约束），提示改用 `append_finding_instance` 追加实例或合并到已有漏洞。默认值调整为 0（不限制），可在系统设置按需开启；`family_stats` 的 finding 计数改按 `findings.family_key` 统计（旧数据回退原 `root_cause_sig` 近似）。
+
+#### 修复的问题
+
+- **修复凭据库密钥重置非原子**：此前重加密凭据与写入 `settings.secret_key` 分两步执行，中途失败会让密钥与密文不匹配。现 `RotateSecretKey` 在同一事务内完成重加密与写 settings，失败整体回滚。
+- **修复掩码对短凭据暴露过多字符**：5–7 位凭据此前仅遮住 2 位。现改为 ≤7 位全掩码、8–9 位保留首尾各 1 位、≥10 位保留前 2 后 4。
+- **修复漏洞回执携带原始请求/响应头**：`report_finding` 新建与重复上报两条路径统一剥离 `ReqHead`/`RespHead`，避免 Cookie / Authorization 进入模型上下文。
+- **修复重复上报时新资产未并入已有 finding**：重复分支现在把本次 `asset_ids` 去重并入已有 finding。
+- **修复合并/拆分不可回溯**：新增 `finding_instances.merged_from` / `merge_marker` 与 `findings.merge_meta`；拒绝重复合并、链式合并与环；拆分时迁回实例、移除合并记录实例并还原目标资产。
+- **修复 `use_secret` 把 3xx 记为 `used_ok`**：现仅 2xx 记成功，3xx 记 `used_failed` 并说明重定向未跟随。
+- **修复删除凭据连带删除审计记录**：`secret_reveals` 去掉 `secret_id` 级联外键，增 `task_id` / `label` 快照；列表改 LEFT JOIN，凭据删除后审计仍按任务保留并显示「已删除」徽标。
+- **修复凭据库密钥损坏时状态接口 500、无法恢复**：`GET /api/settings/secret-key` 不再报错，返回 `corrupted` / `error`（含格式非法与无法解密存量凭据检测）；支持粘贴备份密钥恢复（校验能解开全部凭据后采纳）与「丢弃现有凭据并重置」（单事务删除凭据并写入新密钥），设置页展示「密钥损坏」提示与确认框。
 
 #### 优化
 
 - **凭据库密钥改为可在系统设置页管理**：新增「系统设置 → 凭据库密钥」卡片，支持一键随机生成/重置（`GET/PUT /api/settings/secret-key`）与自定义密钥（32 字节 base64 或 64 位 hex）；重置时自动用旧密钥解密、新密钥重新加密已有凭据并重算 HMAC 指纹（同一事务，失败整体回滚），旧密钥不可用且已有凭据时拒绝更换。密钥只保存在 `settings.secret_key`（不再读取环境变量，`.env`/compose 已移除该项），随数据库持久化；「复制密钥」兼容 HTTP 非安全上下文，隐藏（星号）与显示状态均可一键复制。
-- 提示词同步凭据与查重/配额约定：凭据只走 `store_secret`/`use_secret`、引用写 `secret_ref:<id>`，`report_finding` 传根因签名参数，`add_intent` 超限时带 `family_key`/`override_reason`。
+- 提示词同步凭据与查重/配额约定：凭据只走 `store_secret`/`use_secret`、引用写 `secret_ref:<id>`，`report_finding` 传根因签名参数，`add_intent` 超限时带 `family_key`/`override_reason`；worker 提示词与 `report_finding` 工具说明补充「同族 finding 达上限被 `family_quota` 拒绝时改用 `append_finding_instance`」。
+- **清理孤儿代码**：移除不可达的 `agent/goals.go:DecomposeGoals`、`db/nkey.go` 中未使用的键生成函数、`enrich.isBlank`、`db.FindingIDByNodeID`，以及前端 `api.ts` 中 15 个无调用方的客户端方法；`deleteTaskFiles`、`sidequestion.BuildRequest`、`guard.New` 仍被测试引用，保留。
 
 ### 执行计划（定时任务）
 

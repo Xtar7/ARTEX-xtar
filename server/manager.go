@@ -14,13 +14,13 @@ import (
 	"sync"
 	"time"
 
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Xtar7/ARTEX-xtar/agent"
 	pgdb "github.com/Xtar7/ARTEX-xtar/db"
 	"github.com/Xtar7/ARTEX-xtar/enrich"
 	"github.com/Xtar7/ARTEX-xtar/guard"
 	"github.com/Xtar7/ARTEX-xtar/intercept"
 	"github.com/Xtar7/ARTEX-xtar/traffic"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // Task is one engagement: a description + goal + its own exploration store,
@@ -55,19 +55,20 @@ type Task struct {
 	CompanyIDs         []int64 `json:"company_ids,omitempty"`
 	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
-	TimeoutSeconds       int                    `json:"timeout_seconds"`
-	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
-	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	TimeoutSeconds       int  `json:"timeout_seconds"`
+	PlanHeartbeatSeconds int  `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
+	CoverageEnabled      bool `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	ExportPlaintext      bool `json:"export_plaintext"`       // 任务级「漏洞详情复制/下载包含明文凭据」开关(默认关)
 	// RunWindow 是运行时段(定时任务);nil=不限时段。WindowPaused 表示当前暂停是否由时段触发。
-	RunWindow            *RunWindow `json:"run_window,omitempty"`
-	WindowPaused         bool       `json:"window_paused,omitempty"`
-	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
-	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
-	Store                *pgdb.ExplorationStore `json:"-"`
-	Guard                *guard.Guard           `json:"-"`
-	notify               chan struct{}
-	lifecycleMu          sync.RWMutex
-	llmMu                sync.RWMutex
+	RunWindow    *RunWindow             `json:"run_window,omitempty"`
+	WindowPaused bool                   `json:"window_paused,omitempty"`
+	FirstRunAt   int64                  `json:"first_run_at,omitempty"`
+	DeadlineAt   int64                  `json:"deadline_at,omitempty"`
+	Store        *pgdb.ExplorationStore `json:"-"`
+	Guard        *guard.Guard           `json:"-"`
+	notify       chan struct{}
+	lifecycleMu  sync.RWMutex
+	llmMu        sync.RWMutex
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
@@ -81,22 +82,23 @@ type Task struct {
 // updateLifecycle instead of reading or writing the corresponding Task fields
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
-	Name          string
-	PinnedAt      int64
-	Status        string
-	Paused        bool
-	Queued        bool
-	QueuedAt      int64
-	QueueMode     string
-	CompletedAt   int64
-	FirstRunAt    int64
-	DeadlineAt    int64
-	SourceTaskIDs []int64
-	CompanyIDs    []int64
-	CategoryID    *int64
-	CategoryName  string
-	RunWindow     *RunWindow
-	WindowPaused  bool
+	Name            string
+	PinnedAt        int64
+	Status          string
+	Paused          bool
+	Queued          bool
+	QueuedAt        int64
+	QueueMode       string
+	CompletedAt     int64
+	FirstRunAt      int64
+	DeadlineAt      int64
+	SourceTaskIDs   []int64
+	CompanyIDs      []int64
+	CategoryID      *int64
+	CategoryName    string
+	RunWindow       *RunWindow
+	WindowPaused    bool
+	ExportPlaintext bool
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -110,22 +112,23 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
-		Name:          t.Name,
-		PinnedAt:      t.PinnedAt,
-		Status:        t.Status,
-		Paused:        t.Paused,
-		Queued:        t.Queued,
-		QueuedAt:      t.QueuedAt,
-		QueueMode:     t.QueueMode,
-		CompletedAt:   t.CompletedAt,
-		FirstRunAt:    t.FirstRunAt,
-		DeadlineAt:    t.DeadlineAt,
-		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
-		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
-		CategoryID:    cloneInt64Ptr(t.CategoryID),
-		CategoryName:  t.CategoryName,
-		RunWindow:     t.RunWindow,
-		WindowPaused:  t.WindowPaused,
+		Name:            t.Name,
+		PinnedAt:        t.PinnedAt,
+		Status:          t.Status,
+		Paused:          t.Paused,
+		Queued:          t.Queued,
+		QueuedAt:        t.QueuedAt,
+		QueueMode:       t.QueueMode,
+		CompletedAt:     t.CompletedAt,
+		FirstRunAt:      t.FirstRunAt,
+		DeadlineAt:      t.DeadlineAt,
+		SourceTaskIDs:   append([]int64(nil), t.SourceTaskIDs...),
+		CompanyIDs:      append([]int64(nil), t.CompanyIDs...),
+		CategoryID:      cloneInt64Ptr(t.CategoryID),
+		CategoryName:    t.CategoryName,
+		RunWindow:       t.RunWindow,
+		WindowPaused:    t.WindowPaused,
+		ExportPlaintext: t.ExportPlaintext,
 	}
 }
 
@@ -152,6 +155,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CategoryName = state.CategoryName
 	t.RunWindow = state.RunWindow
 	t.WindowPaused = state.WindowPaused
+	t.ExportPlaintext = state.ExportPlaintext
 	t.lifecycleMu.Unlock()
 }
 
@@ -856,10 +860,33 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
+		ExportPlaintext: pt.ExportPlaintext,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		RunWindow: window, WindowPaused: pt.WindowPaused,
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
+}
+
+// SetTaskExportPlaintext 持久化任务级明文导出开关并同步内存中的任务状态。
+func (m *Manager) SetTaskExportPlaintext(taskID string, enabled bool) error {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return sql.ErrNoRows
+	}
+	if err := m.pg.SetTaskExportPlaintext(id, enabled); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	m.mu.RUnlock()
+	if task != nil {
+		task.updateLifecycle(func(state *taskLifecycleState) {
+			state.ExportPlaintext = enabled
+		})
+	}
+	return nil
 }
 
 // UpdateTaskMetadata changes list-only task metadata without interrupting any

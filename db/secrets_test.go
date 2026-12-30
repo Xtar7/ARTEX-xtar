@@ -44,15 +44,38 @@ func TestSecretCrypto(t *testing.T) {
 	if _, err := DecryptSecret(other, enc); !errors.Is(err, ErrSecretDecrypt) {
 		t.Fatalf("wrong key should fail: %v", err)
 	}
-	// 掩码保留前缀/尾 4
+	// 掩码保留前缀/尾 4；短值全掩码或只露首尾各 1 位，不再暴露大部分字符
 	if got := MaskSecretValue("SuperSecret123"); got != "Su****t123" {
 		t.Fatalf("mask: %q", got)
 	}
-	if got := MaskSecretValue("abc"); got != "****" {
-		t.Fatalf("short mask: %q", got)
+	for _, short := range []string{"a", "ab", "abc", "abcd", "12345", "123456", "1234567"} {
+		if got := MaskSecretValue(short); got != "****" {
+			t.Fatalf("short mask %q: %q", short, got)
+		}
+	}
+	if got := MaskSecretValue("12345678"); got != "1****8" {
+		t.Fatalf("8-char mask: %q", got)
+	}
+	if got := MaskSecretValue("123456789"); got != "1****9" {
+		t.Fatalf("9-char mask: %q", got)
 	}
 	if got := RedactSecrets("token=SuperSecret123 end", []string{"SuperSecret123"}); strings.Contains(got, "SuperSecret123") || !strings.Contains(got, "Su****t123") {
 		t.Fatalf("redact: %q", got)
+	}
+}
+
+func TestExpandSecretRefs(t *testing.T) {
+	vals := map[int64]string{7: "p@ssw0rd", 12: "tok-123"}
+	text := "Authorization: Bearer secret_ref:#7\nCookie: token=secret_ref:12; unknown=secret_ref:#99"
+	got, n := ExpandSecretRefs(text, vals)
+	if n != 2 {
+		t.Fatalf("expanded count = %d, want 2: %q", n, got)
+	}
+	if !strings.Contains(got, "Bearer p@ssw0rd") || !strings.Contains(got, "token=tok-123") || !strings.Contains(got, "secret_ref:#99") {
+		t.Fatalf("expand result wrong: %q", got)
+	}
+	if same, n := ExpandSecretRefs("no refs", vals); n != 0 || same != "no refs" {
+		t.Fatalf("no-op expand changed text: %q n=%d", same, n)
 	}
 }
 
@@ -131,13 +154,75 @@ func TestSecretsCRUD(t *testing.T) {
 	if upd, err = d.UpdateSecret(ctx, tk.ID, sec.ID, &newLabel, nil, nil); err != nil || upd.Label != newLabel {
 		t.Fatalf("update label: %+v %v", upd, err)
 	}
-	// 删除并级联 reveals
+	// 删除凭据：密文与掩码移除，但审计记录留存（可按任务列出、显示名称快照与已删除标记）
 	ok, err := d.DeleteSecret(ctx, tk.ID, sec.ID)
 	if err != nil || !ok {
 		t.Fatalf("delete: %v %v", ok, err)
 	}
-	if reveals, _ := d.ListSecretReveals(ctx, tk.ID); len(reveals) != 0 {
-		t.Fatalf("reveals should cascade delete: %+v", reveals)
+	if _, err := d.GetSecret(ctx, tk.ID, sec.ID); !errors.Is(err, ErrSecretNotFound) {
+		t.Fatalf("deleted secret should be gone: %v", err)
+	}
+	reveals, err = d.ListSecretReveals(ctx, tk.ID)
+	if err != nil || len(reveals) != 1 {
+		t.Fatalf("reveals should be retained after delete: %+v %v", reveals, err)
+	}
+	if reveals[0].SecretID != sec.ID || !reveals[0].SecretDeleted || reveals[0].Label == "" {
+		t.Fatalf("retained reveal metadata wrong: %+v", reveals[0])
+	}
+}
+
+// TestRotateSecretKeyAtomic 验证轮换与 settings.secret_key 更新在同一事务：
+// 旧密钥解不开时整体回滚，settings 保持原值。
+func TestRotateSecretKeyAtomic(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	ctx := context.Background()
+	oldSetting, hadOld, _ := d.GetSetting(SecretKeySettingKey)
+	defer func() {
+		if hadOld {
+			_ = d.SetSetting(SecretKeySettingKey, oldSetting)
+		} else {
+			_, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, SecretKeySettingKey)
+		}
+	}()
+	key1, key2, wrong := testSecretKey(t), testSecretKey(t), testSecretKey(t)
+	raw1 := base64.StdEncoding.EncodeToString(key1)
+	raw2 := base64.StdEncoding.EncodeToString(key2)
+	if err := d.SetSetting(SecretKeySettingKey, raw1); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := d.CreateTask("轮换原子性测试", "目标", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tk.ID)
+	sec, _, err := d.CreateSecret(ctx, key1, SecretInput{TaskID: tk.ID, Kind: "password", Value: "Atomic-Rotate-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 旧密钥错误：必须报错且 settings 不被改写
+	if _, err := d.RotateSecretKey(ctx, wrong, key2, raw2); err == nil {
+		t.Fatal("rotate with wrong old key should fail")
+	}
+	if got, _, _ := d.ResolveSecretKey(); !bytes.Equal(got, key1) {
+		t.Fatal("settings.secret_key changed despite failed rotation")
+	}
+	if got, _, err := d.GetSecretValue(ctx, key1, tk.ID, sec.ID); err != nil || got != "Atomic-Rotate-1" {
+		t.Fatalf("secret should still decrypt with old key: %q %v", got, err)
+	}
+	// 正常轮换：settings 同步更新，新密钥可解密
+	n, err := d.RotateSecretKey(ctx, key1, key2, raw2)
+	if err != nil || n < 1 {
+		t.Fatalf("rotate: n=%d err=%v", n, err)
+	}
+	if got, _, _ := d.ResolveSecretKey(); !bytes.Equal(got, key2) {
+		t.Fatal("settings.secret_key not updated with rotation")
+	}
+	if got, _, err := d.GetSecretValue(ctx, key2, tk.ID, sec.ID); err != nil || got != "Atomic-Rotate-1" {
+		t.Fatalf("secret should decrypt with new key: %q %v", got, err)
 	}
 }
 

@@ -32,9 +32,11 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import type { SecretReveal, TaskSecret } from "@/lib/types";
+import { copyText } from "@/lib/utils";
 
 function fmtTime(ts?: string) {
   if (!ts) return "—";
@@ -58,6 +60,9 @@ export function SecretsTab({ taskId }: { taskId: string }) {
   const [showAudit, setShowAudit] = React.useState(false);
   const [revealed, setRevealed] = React.useState<{ label: string; value: string } | null>(null);
   const [removeTarget, setRemoveTarget] = React.useState<TaskSecret | null>(null);
+  // 任务级「漏洞详情复制/下载包含明文凭据」开关（持久化在 tasks.export_plaintext）。
+  const [exportPlaintext, setExportPlaintext] = React.useState(false);
+  const [savingExportPlaintext, setSavingExportPlaintext] = React.useState(false);
 
   const [kind, setKind] = React.useState("password");
   const [label, setLabel] = React.useState("");
@@ -80,6 +85,28 @@ export function SecretsTab({ taskId }: { taskId: string }) {
   React.useEffect(() => {
     void load();
   }, [load]);
+
+  React.useEffect(() => {
+    api
+      .task(taskId)
+      .then((t) => setExportPlaintext(!!t.export_plaintext))
+      .catch(() => undefined);
+  }, [taskId]);
+
+  const toggleExportPlaintext = async (next: boolean) => {
+    setSavingExportPlaintext(true);
+    try {
+      await api.setTaskExportPlaintext(taskId, next);
+      setExportPlaintext(next);
+      toast.success(
+        next ? "已开启：本任务漏洞详情复制/下载将包含明文凭据" : "已关闭：漏洞详情复制/下载仅保留占位/脱敏",
+      );
+    } catch (e) {
+      toast.error("设置失败：" + (e as Error).message);
+    } finally {
+      setSavingExportPlaintext(false);
+    }
+  };
 
   const create = async () => {
     if (!value) {
@@ -241,6 +268,11 @@ export function SecretsTab({ taskId }: { taskId: string }) {
                   <TableCell className="whitespace-nowrap text-muted-foreground text-xs">{fmtTime(r.at)}</TableCell>
                   <TableCell>
                     {r.label || "—"} <span className="font-mono text-muted-foreground text-xs">#{r.secret_id}</span>
+                    {r.secret_deleted ? (
+                      <Badge variant="outline" className="ml-1.5">
+                        已删除
+                      </Badge>
+                    ) : null}
                   </TableCell>
                   <TableCell className="whitespace-nowrap text-xs">
                     {r.action === "use" ? "代发请求" : "查看明文"}
@@ -289,6 +321,32 @@ export function SecretsTab({ taskId }: { taskId: string }) {
       </div>
 
       <Card className="overflow-hidden py-0">{listContent}</Card>
+
+      {/* 任务级明文导出开关 */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <EyeIcon className="size-4" />
+            漏洞详情复制/下载包含明文凭据
+          </CardTitle>
+          <CardDescription>
+            开启后，本任务发现的漏洞在详情页复制摘要、证据、详细报告及下载报告时，会把{" "}
+            <code className="font-mono">secret_ref:#id</code>{" "}
+            展开为对应凭据明文（便于复测）；页面展示仍保持脱敏/占位。仅对本任务生效，默认关闭。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex items-center justify-between gap-4">
+          <Label htmlFor="export-plaintext" className="text-sm font-normal text-muted-foreground">
+            {exportPlaintext ? "已开启 · 复制/下载将包含明文凭据" : "已关闭 · 复制/下载仅保留占位/脱敏"}
+          </Label>
+          <Switch
+            id="export-plaintext"
+            checked={exportPlaintext}
+            disabled={savingExportPlaintext}
+            onCheckedChange={(v) => void toggleExportPlaintext(!!v)}
+          />
+        </CardContent>
+      </Card>
 
       {/* 手动录入 */}
       <Card>
@@ -392,10 +450,11 @@ export function SecretsTab({ taskId }: { taskId: string }) {
             <Button
               variant="outline"
               onClick={() => {
-                if (revealed?.value) {
-                  void navigator.clipboard?.writeText(revealed.value);
-                  toast.success("已复制");
-                }
+                if (!revealed?.value) return;
+                void copyText(revealed.value).then((ok) => {
+                  if (ok) toast.success("已复制");
+                  else toast.error("复制失败，请手动选择复制");
+                });
               }}
             >
               复制

@@ -11,6 +11,9 @@ import { cn, copyText } from "@/lib/utils";
 type CopyButtonProps = {
   // 要复制的文本;为空则按钮禁用。
   text: string | null | undefined;
+  // 可选:点击时异步获取要复制的文本(例如向服务端换取展开明文后的内容)。
+  // 提供后优先使用它的返回值;抛错时提示失败且不复制。
+  resolveText?: () => Promise<string>;
   // 复制成功后的 toast 文案,默认「已复制」。
   successMessage?: string;
   label?: React.ReactNode;
@@ -23,6 +26,7 @@ type CopyButtonProps = {
 // 下自动降级(见 copyText)。
 export function CopyButton({
   text,
+  resolveText,
   successMessage = "已复制",
   label = "复制",
   size = "sm",
@@ -39,8 +43,17 @@ export function CopyButton({
   }, []);
 
   async function handleCopy() {
-    if (!text) return;
-    const ok = await copyText(text);
+    let value = text;
+    if (resolveText) {
+      try {
+        value = await resolveText();
+      } catch (e) {
+        toast.error((e as Error).message || "获取内容失败");
+        return;
+      }
+    }
+    if (!value) return;
+    const ok = await copyText(value);
     if (ok) {
       setCopied(true);
       toast.success(successMessage);
@@ -57,7 +70,7 @@ export function CopyButton({
       size={size}
       variant={variant}
       className={cn(className)}
-      disabled={!text}
+      disabled={!text && !resolveText}
       onClick={handleCopy}
     >
       {copied ? <CheckIcon /> : <CopyIcon />}

@@ -27,8 +27,8 @@ import { downloadMarkdown } from "@/lib/download";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus, Severity } from "@/lib/types";
 
-import { FindingLineageView } from "./lineage";
 import { FindingInstancesCard } from "./instances-card";
+import { FindingLineageView } from "./lineage";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
 const FINDING_STATUSES: FindingStatus[] = [
@@ -131,10 +131,22 @@ function FindingDetailInner() {
 
   const title = finding.name || finding.vulnclass || "未分类";
 
-  const downloadReport = () => {
+  // 任务开启明文导出时，复制/下载由服务端把 secret_ref:#id 展开为明文；页面显示仍用脱敏字段。
+  const resolveFieldText = async (field: "summary" | "evidence" | "report", fallback: string) => {
+    if (!finding.export_plaintext) return fallback;
+    const r = await api.findingExportText(id, field);
+    return r.text;
+  };
+
+  const downloadReport = async () => {
     if (!finding.report) return;
-    const name = downloadMarkdown(title, finding.report);
-    toast.success(`已下载 ${name}`);
+    try {
+      const text = finding.export_plaintext ? (await api.findingExportText(id, "report")).text : finding.report;
+      const name = downloadMarkdown(title, text);
+      toast.success(`已下载 ${name}`);
+    } catch (e) {
+      toast.error("下载失败：" + (e as Error).message);
+    }
   };
 
   return (
@@ -159,6 +171,14 @@ function FindingDetailInner() {
           {finding.inherited && finding.source_task_id && (
             <Badge variant="outline">来源任务 #{finding.source_task_id} · 只读</Badge>
           )}
+          {finding.export_plaintext && (
+            <Badge
+              variant="outline"
+              title="本任务已开启：复制/下载摘要、证据、详细报告时会把 secret_ref 展开为凭据明文；页面显示仍为脱敏"
+            >
+              复制/下载含明文
+            </Badge>
+          )}
         </div>
         <TabsList>
           <TabsTrigger value="overview">概览</TabsTrigger>
@@ -176,7 +196,13 @@ function FindingDetailInner() {
               <Card>
                 <CardHeader className="flex-row items-center justify-between">
                   <CardTitle className="text-sm">摘要</CardTitle>
-                  {finding.summary && <CopyButton text={finding.summary} successMessage="已复制摘要" />}
+                  {finding.summary && (
+                    <CopyButton
+                      text={finding.summary}
+                      resolveText={() => resolveFieldText("summary", finding.summary)}
+                      successMessage="已复制摘要"
+                    />
+                  )}
                 </CardHeader>
                 <CardContent>
                   <ClampText
@@ -192,7 +218,13 @@ function FindingDetailInner() {
               <Card>
                 <CardHeader className="flex-row items-center justify-between">
                   <CardTitle className="text-sm">证据 / PoC</CardTitle>
-                  {finding.evidence && <CopyButton text={finding.evidence} successMessage="已复制 PoC" />}
+                  {finding.evidence && (
+                    <CopyButton
+                      text={finding.evidence}
+                      resolveText={() => resolveFieldText("evidence", finding.evidence)}
+                      successMessage="已复制 PoC"
+                    />
+                  )}
                 </CardHeader>
                 <CardContent>
                   {finding.evidence ? (
@@ -217,8 +249,12 @@ function FindingDetailInner() {
                   <CardTitle className="text-sm">详细报告</CardTitle>
                   {finding.report && (
                     <div className="flex items-center gap-1.5">
-                      <CopyButton text={finding.report} successMessage="已复制详细报告" />
-                      <Button size="sm" variant="outline" onClick={downloadReport}>
+                      <CopyButton
+                        text={finding.report}
+                        resolveText={() => resolveFieldText("report", finding.report || "")}
+                        successMessage="已复制详细报告"
+                      />
+                      <Button size="sm" variant="outline" onClick={() => void downloadReport()}>
                         <DownloadIcon /> 下载 .md
                       </Button>
                     </div>

@@ -289,7 +289,6 @@ export const api = {
   setTaskRunWindow: (id: string, runWindow: TaskRunWindow | null) =>
     put<Task>(`/tasks/${id}/run-window`, { run_window: runWindow }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
@@ -376,7 +375,6 @@ export const api = {
     post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/${intentId}/rerun`),
   // 批量重跑本任务全部 blocked 意图（一次网络/LLM 断连导致多条 blocked 时一键全部重试）。
   rerunBlocked: (taskId: string) => post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/rerun-blocked`),
-  setActive: (id: string) => post<{ active: string }>("/active", { id }),
   // ---- stats ----
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
   // 资产测试覆盖度(粗估，供参考)：范围内资产被 fact 碰过的占比 + 按类型的 总数/已测。
@@ -513,11 +511,6 @@ export const api = {
     get<{ count: number; total: number; assets: Asset[] }>(
       `/assets?task_id=${encodeURIComponent(taskId)}&dsl=${encodeURIComponent(dsl)}&type=${encodeURIComponent(type)}&limit=${limit}&offset=${offset}`,
     ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
-  attachTaskAssets: (taskId: string, assetIds: number[], sourceSummary: string) =>
-    post<TaskAssetMutation>(`/tasks/${taskId}/assets`, {
-      asset_ids: assetIds,
-      source_summary: sourceSummary,
-    }),
   registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
     post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
   detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
@@ -608,6 +601,12 @@ export const api = {
     get<Finding>(
       `/exploration/findings/${id}${contextTaskId ? `?context_task=${encodeURIComponent(contextTaskId)}` : ""}`,
     ),
+  // 任务开启「复制/下载包含明文凭据」时，向服务端换取展开 secret_ref:#id 后的文本。
+  findingExportText: (id: string, field: "summary" | "evidence" | "report") =>
+    post<{ text: string; expanded: number }>(`/exploration/findings/${encodeURIComponent(id)}/export-text`, { field }),
+  // 任务级明文导出开关（持久化在 tasks.export_plaintext）。
+  setTaskExportPlaintext: (taskId: string, enabled: boolean) =>
+    put<{ enabled: boolean }>(`/tasks/${encodeURIComponent(taskId)}/plaintext-export`, { enabled }),
   findingTraffic: (id: string, contextTask?: string) =>
     get<FindingTraffic>(
       `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
@@ -687,14 +686,6 @@ export const api = {
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
   // 同族实例 / 人工合并 / 拆分（docs/spec-dedupe-family-secrets.md §1.5）
-  findingInstances: (id: string) =>
-    get<{ instances: FindingInstance[] }>(`/exploration/findings/${encodeURIComponent(id)}/instances`).then((r) =>
-      arr(r.instances),
-    ),
-  appendFindingInstance: (
-    id: string,
-    body: { host?: string; endpoint?: string; param?: string; asset_id?: number; note?: string },
-  ) => post<FindingInstance>(`/exploration/findings/${encodeURIComponent(id)}/instances`, body),
   mergeFinding: (id: string, intoFindingId: string) =>
     post<Finding>(`/exploration/findings/${encodeURIComponent(id)}/merge`, { into_finding_id: intoFindingId }),
   splitFinding: (id: string) => post<Finding>(`/exploration/findings/${encodeURIComponent(id)}/split`, {}),
@@ -710,8 +701,6 @@ export const api = {
       `/secrets/${encodeURIComponent(id)}/reveal${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`,
       {},
     ),
-  updateSecret: (id: string, body: { label?: string; kind?: string; verify_status?: string; task_id?: string }) =>
-    patch<TaskSecret>(`/secrets/${encodeURIComponent(id)}`, body),
   deleteSecret: (id: string, taskId?: string) =>
     del<{ deleted: boolean; id: number }>(
       `/secrets/${encodeURIComponent(id)}${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`,
@@ -741,7 +730,6 @@ export const api = {
       sessions: arr(r.sessions),
       total: r.total,
     })),
-  tokenDaily: (days = 30) => get<DailyTokenBucket[]>(`/tokens/daily?days=${days}`).then(arr),
   conversationTokens: () =>
     get<ConvTokenSummary[]>("/tokens/conversations")
       .then(arr)
@@ -865,7 +853,8 @@ export const api = {
   // 凭据库密钥管理：generate=true 随机生成并重置；key=... 保存自定义密钥。
   // 已有凭据时服务端会用旧密钥解密、新密钥重加密（迁移），旧密钥不可用则拒绝。
   secretKey: () => get<SecretKeyStatus>(`/settings/secret-key`),
-  setSecretKey: (body: { key?: string; generate?: boolean }) => put<SecretKeyStatus>(`/settings/secret-key`, body),
+  setSecretKey: (body: { key?: string; generate?: boolean; discard?: boolean }) =>
+    put<SecretKeyStatus>(`/settings/secret-key`, body),
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
     web_search_backend?: string;
@@ -958,30 +947,6 @@ export const api = {
   gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),
 
   // ---- LLM ----
-  getLLM: () =>
-    get<{
-      configured: boolean;
-      provider: string;
-      model: string;
-      base_url: string;
-      proxy?: string;
-      key_set: boolean;
-      rate_per_second?: number;
-      rate_per_minute?: number;
-      context_window_k?: number;
-      thinking_type?: string;
-      reasoning_effort?: string;
-    }>("/llm"),
-  setLLM: (
-    provider: string,
-    model: string,
-    base_url: string,
-    api_key: string,
-    rate_per_second = 0,
-    rate_per_minute = 0,
-    proxy = "",
-    context_window_k = 0,
-  ) => post("/llm", { provider, model, base_url, proxy, api_key, rate_per_second, rate_per_minute, context_window_k }),
   testLLM: (
     provider: string,
     model: string,
@@ -1051,16 +1016,12 @@ export const api = {
   agents: () => get<{ agents: Agent[] }>("/agents").then((r) => arr(r.agents)),
   getAgent: (key: string) => get<AgentDetail>(`/agents/${key}`),
   createAgent: (key: string, name: string, description = "") => post<Agent>("/agents", { key, name, description }),
-  updateAgent: (key: string, name: string, description = "") =>
-    patch<{ ok: boolean }>(`/agents/${key}`, { name, description }),
   deleteAgent: (key: string) => del<{ deleted: string }>(`/agents/${key}`),
 
   // ---- conversations (chat page) ----
   conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
   createConversation: (agent_key: string, title = "", llm_profile_id?: number | null) =>
     post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null }),
-  updateConversation: (id: number, input: { title?: string; pinned?: boolean }) =>
-    patch<Conversation>(`/conversations/${id}`, input),
   renameConversation: (id: number, title: string) => patch<Conversation>(`/conversations/${id}`, { title }),
   pinConversation: (id: number, pinned: boolean) => patch<Conversation>(`/conversations/${id}`, { pinned }),
   updateConversationProfile: (id: number, llm_profile_id: number | null) =>
@@ -1125,13 +1086,8 @@ export const api = {
       trigger_max_parallel?: number;
     },
   ) => put<{ ok: boolean }>(`/agents/${key}/config`, patch),
-  agentPromptVersions: (key: string) =>
-    get<{ versions: PromptVersion[] }>(`/agents/${key}/prompts`).then((r) => arr(r.versions)),
-  agentVariables: (key: string) =>
-    get<{ variables: PromptVar[] }>(`/agents/${key}/variables`).then((r) => arr(r.variables)),
   previewAgentPrompt: (key: string, template: string, sample?: Record<string, string>) =>
     post<{ rendered: string; error?: string }>(`/agents/${key}/prompt/preview`, { template, sample }),
-  getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/agents/${key}/visibility`),
   setAgentVisibility: (key: string, mcp: number[], skill: string[]) =>
     put<{ ok: boolean }>(`/agents/${key}/visibility`, { mcp, skill }),
 
@@ -1221,7 +1177,6 @@ export const api = {
     meta: { mcps?: string[]; description?: string; license?: string; compatibility?: string },
   ) => put<{ ok: boolean }>(`/skills/${name}/meta`, meta),
   createSkillDir: (skill: string, path: string) => post<{ dir: string }>(`/skills/${skill}/dirs`, { path }),
-  skillFiles: (name: string) => get<{ files: string[] }>(`/skills/${name}/files`).then((r) => r.files),
   readSkillFile: (name: string, file: string) =>
     get<{ content: string; file: string }>(`/skills/${name}/files/${file}`).then((r) => r.content),
   writeSkillFile: (name: string, file: string, content: string) =>

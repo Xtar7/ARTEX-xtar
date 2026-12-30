@@ -565,6 +565,9 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window JSONB;
 -- 本次暂停是否由运行时段触发;只有它为 true 时,窗口开始才自动恢复,
 -- 避免把用户手动暂停的任务悄悄拉起来。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS window_paused BOOLEAN NOT NULL DEFAULT false;
+-- 任务级明文导出开关：开启后，本任务漏洞详情页复制/下载摘要、证据、详细报告时
+-- 服务端会把 secret_ref:#id 展开为凭据明文；页面显示仍为脱敏/占位。默认关闭。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS export_plaintext BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_tasks_category ON tasks(category_id, created_at DESC)
     WHERE deleted_at IS NULL AND category_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_pinned ON tasks(pinned_at DESC)
@@ -1417,6 +1420,11 @@ CREATE TABLE IF NOT EXISTS finding_instances (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_finding_instances_finding ON finding_instances(finding_id);
+-- 合并/拆分可回溯：merged_from/merge_marker 标记由合并迁入目标的实例与「合并自 finding #N」记录实例；
+-- merge_meta 保存 child 合并时目标的原始资产列表（JSON），拆分时用于还原目标的 asset_ids。
+ALTER TABLE finding_instances ADD COLUMN IF NOT EXISTS merged_from  BIGINT  NOT NULL DEFAULT 0;
+ALTER TABLE finding_instances ADD COLUMN IF NOT EXISTS merge_marker BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS merge_meta JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 -- =====================================================================
 -- P. 漏洞族软配额（docs/spec-dedupe-family-secrets.md §2.1）
@@ -1424,6 +1432,10 @@ CREATE INDEX IF NOT EXISTS idx_finding_instances_finding ON finding_instances(fi
 -- family_key：意图所属的「漏洞族」（根因签名或 root_cause_sig 短哈希）；空 = 不参与配额（旧行为）。
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS family_key TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_exp_nodes_family ON exploration_nodes(exploration_id, family_key) WHERE kind='intent' AND family_key <> '';
+-- finding 侧族键（方案 A：max_findings_per_family 生效）：新建 finding 时继承关联意图的
+-- family_key，取不到时退化为 root_cause 标签；空 = 不参与 finding 配额。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS family_key TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_findings_task_family ON findings(task_id, family_key) WHERE family_key <> '';
 
 -- =====================================================================
 -- Q. 秘密库（docs/spec-dedupe-family-secrets.md §3.1）
@@ -1464,3 +1476,30 @@ CREATE INDEX IF NOT EXISTS idx_secret_reveals_secret ON secret_reveals(secret_id
 -- detail 存脱敏后的摘要（如 "POST https://host/path -> 200"），绝不存明文。
 ALTER TABLE secret_reveals ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'reveal';
 ALTER TABLE secret_reveals ADD COLUMN IF NOT EXISTS detail TEXT NOT NULL DEFAULT '';
+
+-- 审计留存：删除凭据不再级联删除审计记录。secret_id 保留历史 id（去掉外键级联），
+-- task_id/label 在写入审计时快照，保证凭据删除后仍可按任务列出并显示名称。
+ALTER TABLE secret_reveals ADD COLUMN IF NOT EXISTS label TEXT NOT NULL DEFAULT '';
+DO $$
+DECLARE c record;
+BEGIN
+    -- 去掉 secret_id -> secrets 的外键（原先 ON DELETE CASCADE 会连带删除审计）。
+    FOR c IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'secret_reveals'::regclass
+          AND confrelid = 'secrets'::regclass
+          AND contype = 'f'
+    LOOP
+        EXECUTE format('ALTER TABLE secret_reveals DROP CONSTRAINT %I', c.conname);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'secret_reveals' AND column_name = 'task_id'
+    ) THEN
+        ALTER TABLE secret_reveals ADD COLUMN task_id BIGINT REFERENCES tasks(id) ON DELETE CASCADE;
+        UPDATE secret_reveals r SET task_id = s.task_id,
+            label = CASE WHEN r.label = '' THEN s.label ELSE r.label END
+            FROM secrets s WHERE r.secret_id = s.id;
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_secret_reveals_task ON secret_reveals(task_id, id DESC);

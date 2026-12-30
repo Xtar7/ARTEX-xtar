@@ -2124,6 +2124,11 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 	}
 	assets := s.resolveAssetIDs(f.AssetIDs)
 	dto := findingFromDB(f, assets)
+	if f.TaskID != nil {
+		if enabled, terr := s.m.pg.TaskExportPlaintext(*f.TaskID); terr == nil {
+			dto.ExportPlaintext = enabled
+		}
+	}
 	if instances, err := s.m.pg.ListFindingInstances(r.Context(), id); err == nil && len(instances) > 0 {
 		dto.Instances = instances
 	}
