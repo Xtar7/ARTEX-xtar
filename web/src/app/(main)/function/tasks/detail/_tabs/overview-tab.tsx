@@ -1101,7 +1101,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                   <div className="ml-auto flex shrink-0 items-center gap-1.5 text-xs">
                     <span className="text-muted-foreground">active {stat.open}</span>
                     <span className="text-muted-foreground">finding {stat.findings}</span>
-                    {stat.frozen && <StatusBadge domain="intent" value="blocked" />}
+                    {stat.frozen && (
+                      <span title="该族当前无进行中意图、已有结束意图且暂无 finding（只读提示，不代表意图执行出错）">
+                        <StatusBadge domain="family" value="frozen" />
+                      </span>
+                    )}
                   </div>
                 </div>
               ))}

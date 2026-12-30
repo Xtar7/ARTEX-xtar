@@ -109,6 +109,11 @@ const delivery: Record<string, StatusMeta> = {
   skipped: { label: "已跳过", tone: "neutral" },
 };
 
+// 漏洞族统计（只读启发式提示，不是意图状态）：同族无 active 意图、已有结束意图且 0 finding。
+const family: Record<string, StatusMeta> = {
+  frozen: { label: "无进展", tone: "slate" },
+};
+
 const maps = {
   intent,
   task,
@@ -119,6 +124,7 @@ const maps = {
   audit,
   node,
   delivery,
+  family,
 } as const;
 
 export type StatusDomain = keyof typeof maps;
