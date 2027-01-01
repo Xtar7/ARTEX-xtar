@@ -8,6 +8,24 @@ import (
 	"github.com/Xtar7/ARTEX-xtar/db"
 )
 
+func TestMarkdownURLBaseCompletion(t *testing.T) {
+	f := &db.DBFinding{
+		ID: 9, Name: "越权", VulnClass: "IDOR", Severity: "high", Summary: "s", Evidence: "poc",
+		Endpoint: "/v5/attachment/{id}/download", NormPath: "/v5/attachment/{id}/download",
+	}
+	md := Markdown(Input{
+		Title: "t", Findings: []*db.DBFinding{f},
+		URLBases: map[int64]string{9: "https://api.example.com/v5/seed"},
+	})
+	want := "- **漏洞 URL**：`https://api.example.com/v5/attachment/{id}/download`"
+	if !strings.Contains(md, want) {
+		t.Fatalf("relative endpoint should be completed with base:/n%s", md)
+	}
+	if strings.Contains(md, "`/v5/attachment/{id}/download`") {
+		t.Fatalf("norm_path fallback should not duplicate completed URL:/n%s", md)
+	}
+}
+
 func TestMarkdownFindingFormat(t *testing.T) {
 	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
 	findings := []*db.DBFinding{

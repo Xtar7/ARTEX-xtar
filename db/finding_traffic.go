@@ -429,8 +429,9 @@ ORDER BY id DESC LIMIT 1`, in.TaskID, sig).Scan(&existingID, &existingNodeID)
 			return nil, err
 		}
 		if err == nil {
+			dupHost, dupEndpoint := resolveFindingEndpoint(tx, in.Endpoint, normPath, in.AssetIDs, prepared, existingID)
 			instanceID, err := insertFindingInstanceTx(tx, existingID, in.TaskID, firstAssetID(in.AssetIDs),
-				extractHostFromEndpoint(in.Endpoint), instanceEndpoint(in.Endpoint, normPath), strings.TrimSpace(in.Param), "duplicate report")
+				dupHost, dupEndpoint, strings.TrimSpace(in.Param), "duplicate report")
 			if err != nil {
 				return nil, err
 			}
@@ -526,8 +527,9 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`, in.TaskI
 		return nil, err
 	}
 	// 首条实例（主实例）。无任务的独立 finding 不写实例（task_id 外键）。
+	primaryHost, primaryEndpoint := resolveFindingEndpoint(tx, in.Endpoint, normPath, in.AssetIDs, prepared, 0)
 	primaryInstanceID, err := insertFindingInstanceTx(tx, out.FindingID, in.TaskID, firstAssetID(in.AssetIDs),
-		extractHostFromEndpoint(in.Endpoint), instanceEndpoint(in.Endpoint, normPath), strings.TrimSpace(in.Param), "primary")
+		primaryHost, primaryEndpoint, strings.TrimSpace(in.Param), "primary")
 	if err != nil {
 		return nil, err
 	}

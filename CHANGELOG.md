@@ -31,6 +31,7 @@
 - **修复漏洞族「无进展」提示被显示成「执行出错」**：总览页漏洞族卡片的 `frozen` 是只读启发式（同族无进行中意图、已有结束意图且 0 finding），此前复用了意图 `blocked` 徽标，文案显示为红色「执行出错」，让人误以为有意图失败。现改为中性的「无进展」徽标并附悬停说明。
 - **修复凭据库密钥损坏时状态接口 500、无法恢复**：`GET /api/settings/secret-key` 不再报错，返回 `corrupted` / `error`（含格式非法与无法解密存量凭据检测）；支持粘贴备份密钥恢复（校验能解开全部凭据后采纳）与「丢弃现有凭据并重置」（单事务删除凭据并写入新密钥），设置页展示「密钥损坏」提示与确认框。
 - **漏洞 URL 不再带 HTTP 方法前缀**：`report_finding` / `append_finding_instance` 的 `endpoint` 约定允许 `GET https://...`、`POST /path` 写法，此前原样落库并出现在报告、导出与详情页。现由 `db.CleanFindingURL` 统一去掉方法前缀（及首尾反引号/引号）：写入 `finding_instances.endpoint` 时清理，读取实例/漏洞、任务报告、发现导出与详情接口对历史数据同样清理；`extractHostFromEndpoint` 也先剥方法再取 host，查重指纹不受影响。
+- **漏洞 URL 自动补全 host**：`endpoint` 只填相对路径时（模型常见写法，或回退的 `norm_path`），由 `db.NormalizeFindingURL` 按「实例 host → 关联资产 `assets.url` → 已绑定流量快照 `url`」的优先级补全为完整 URL，并回填实例 `host`；scheme 优先沿用基准里的真实值（默认 `https`），无任何基准时保留路径、不编造。写入端覆盖 `report_finding`（含重复上报）与 `append_finding_instance`，读取端覆盖 `ListFindingInstances` / `GetFinding` / `ListFindingsForExport`、任务报告与发现导出，历史数据无需迁移。
 
 #### 优化
 

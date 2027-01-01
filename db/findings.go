@@ -490,7 +490,8 @@ RETURNING id, created_at`, s.expID, audit.NodeID, utf8Clean(audit.Worker), utf8C
 func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, error) {
 	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC`
 	cols := findingSelectCols + `, COALESCE(f.report, ''),
-  COALESCE((SELECT i.endpoint FROM finding_instances i WHERE i.finding_id=f.id ORDER BY i.id LIMIT 1), '')`
+  COALESCE((SELECT i.endpoint FROM finding_instances i WHERE i.finding_id=f.id ORDER BY i.id LIMIT 1), ''),
+  COALESCE((SELECT i.host FROM finding_instances i WHERE i.finding_id=f.id ORDER BY i.id LIMIT 1), '')`
 
 	var q string
 	var args []any
@@ -525,14 +526,16 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	defer rows.Close()
 
 	var out []*DBFinding
+	hosts := map[int64]string{}
 	for rows.Next() {
 		f := &DBFinding{}
 		var aidsJSON string
 		var dupOf sql.NullInt64
+		var primaryHost string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
-			&f.RootCauseSig, &f.NormPath, &dupOf, &f.DupState, &f.InstancesCount, &f.Report, &f.Endpoint); err != nil {
+			&f.RootCauseSig, &f.NormPath, &dupOf, &f.DupState, &f.InstancesCount, &f.Report, &f.Endpoint, &primaryHost); err != nil {
 			return nil, err
 		}
 		if dupOf.Valid {
@@ -540,10 +543,31 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 			f.DupOf = &v
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
-		f.Endpoint = CleanFindingURL(f.Endpoint)
+		hosts[f.ID] = strings.TrimSpace(primaryHost)
 		out = append(out, f)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) > 0 {
+		ids := make([]int64, 0, len(out))
+		for _, f := range out {
+			ids = append(ids, f.ID)
+		}
+		bases := d.FindingURLBases(ids)
+		for _, f := range out {
+			ep := f.Endpoint
+			if ep == "" {
+				ep = f.NormPath
+			}
+			base := hosts[f.ID]
+			if base == "" {
+				base = bases[f.ID]
+			}
+			f.Endpoint = NormalizeFindingURL(ep, base)
+		}
+	}
+	return out, nil
 }
 
 // FindingStats is the whole-table aggregate powering the 发现 page's stat cards
@@ -660,15 +684,17 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	f := &DBFinding{}
 	var aidsJSON string
 	var dupOf sql.NullInt64
+	var primaryHost string
 	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, ''),
-  COALESCE((SELECT i.endpoint FROM finding_instances i WHERE i.finding_id=f.id ORDER BY i.id LIMIT 1), '')
+  COALESCE((SELECT i.endpoint FROM finding_instances i WHERE i.finding_id=f.id ORDER BY i.id LIMIT 1), ''),
+  COALESCE((SELECT i.host FROM finding_instances i WHERE i.finding_id=f.id ORDER BY i.id LIMIT 1), '')
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
-		&f.RootCauseSig, &f.NormPath, &dupOf, &f.DupState, &f.InstancesCount, &f.Report, &f.Endpoint)
+		&f.RootCauseSig, &f.NormPath, &dupOf, &f.DupState, &f.InstancesCount, &f.Report, &f.Endpoint, &primaryHost)
 	if dupOf.Valid {
 		v := dupOf.Int64
 		f.DupOf = &v
@@ -680,7 +706,15 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
-	f.Endpoint = CleanFindingURL(f.Endpoint)
+	ep := f.Endpoint
+	if ep == "" {
+		ep = f.NormPath
+	}
+	base := strings.TrimSpace(primaryHost)
+	if base == "" {
+		base = findingURLBase(d, id)
+	}
+	f.Endpoint = NormalizeFindingURL(ep, base)
 	return f, nil
 }
 

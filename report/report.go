@@ -21,6 +21,9 @@ type Input struct {
 	// FindingURLs 按 finding id 提供该漏洞的全部 URL（主实例 + 同族实例，按实例顺序，
 	// report 内会去重）；缺省时回退 findings.endpoint / norm_path。
 	FindingURLs map[int64][]string
+	// URLBases 按 finding id 提供 URL 补全基准（关联资产 / 流量快照 URL，见 db.FindingURLBases）；
+	// 相对路径（无 scheme/host）用它补全，缺省时保持原样。
+	URLBases map[int64]string
 }
 
 type findingView struct {
@@ -36,11 +39,11 @@ type findingView struct {
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
 
-func findingViewFromDB(f *db.DBFinding, extra []string) findingView {
+func findingViewFromDB(f *db.DBFinding, extra []string, base string) findingView {
 	urls := make([]string, 0, len(extra)+1)
 	seen := map[string]bool{}
 	add := func(u string) {
-		u = db.CleanFindingURL(u)
+		u = db.NormalizeFindingURL(u, base)
 		if u == "" || seen[u] {
 			return
 		}
@@ -51,7 +54,10 @@ func findingViewFromDB(f *db.DBFinding, extra []string) findingView {
 		add(u)
 	}
 	add(f.Endpoint)
-	add(f.NormPath)
+	if len(urls) == 0 {
+		// 归一化路径只在完全没有真实 endpoint 时作为回退，避免与已补全的 URL 重复。
+		add(f.NormPath)
+	}
 	return findingView{
 		ID: f.ID, URLs: urls, VulnClass: f.VulnClass, Name: f.Name, Severity: f.Severity,
 		Summary: f.Summary, PoC: f.Evidence, CreatedAt: f.CreatedAt,
@@ -96,7 +102,11 @@ func Markdown(in Input) string {
 			if in.FindingURLs != nil {
 				extra = in.FindingURLs[f.ID]
 			}
-			fs = append(fs, findingViewFromDB(f, extra))
+			base := ""
+			if in.URLBases != nil {
+				base = in.URLBases[f.ID]
+			}
+			fs = append(fs, findingViewFromDB(f, extra, base))
 		}
 		sort.SliceStable(fs, func(i, j int) bool {
 			ri, rj := sevRank[fs[i].Severity], sevRank[fs[j].Severity]

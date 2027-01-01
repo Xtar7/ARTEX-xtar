@@ -225,13 +225,6 @@ func firstAssetID(ids []int64) int64 {
 	return 0
 }
 
-func instanceEndpoint(endpoint, normPath string) string {
-	if e := CleanFindingURL(endpoint); e != "" {
-		return e
-	}
-	return normPath
-}
-
 // FindingInstance 是「同根因的另一个出现位置」。证据仍走 finding_traffic_bindings。
 type FindingInstance struct {
 	ID        int64     `json:"id,string"`
@@ -282,7 +275,28 @@ FROM finding_instances WHERE finding_id=$1 ORDER BY id`, findingID)
 		}
 		out = append(out, it)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// 历史数据兼容：读取时按实例 host → 关联资产 / 流量快照基准补全相对路径。
+	base, baseLoaded := "", false
+	for i := range out {
+		if out[i].Endpoint == "" {
+			continue
+		}
+		if out[i].Host == "" && !baseLoaded {
+			base, baseLoaded = findingURLBase(d, findingID), true
+		}
+		b := out[i].Host
+		if b == "" {
+			b = base
+		}
+		out[i].Endpoint = NormalizeFindingURL(out[i].Endpoint, b)
+		if out[i].Host == "" {
+			out[i].Host = extractHostFromEndpoint(out[i].Endpoint)
+		}
+	}
+	return out, nil
 }
 
 // AppendFindingInstance 给本任务内的 finding 追加一条实例，并把 asset_id 并入
@@ -313,6 +327,25 @@ func (d *DB) AppendFindingInstance(ctx context.Context, taskID, findingID int64,
 	var asset sql.NullInt64
 	it.FindingID, it.TaskID = findingID, fTask.Int64
 	it.Host, it.Endpoint, it.Param, it.Note = strings.TrimSpace(host), CleanFindingURL(endpoint), strings.TrimSpace(param), strings.TrimSpace(note)
+	// 相对路径按 传入 host → 关联资产 url → finding 已有资产/流量基准 补全，并回填 host。
+	if it.Endpoint != "" {
+		base := it.Host
+		if base == "" && assetID > 0 {
+			base = assetURLBase(tx, []int64{assetID})
+		}
+		if base == "" {
+			var ids []int64
+			_ = json.Unmarshal(assetsRaw, &ids)
+			base = assetURLBase(tx, ids)
+		}
+		if base == "" {
+			base = findingURLBase(tx, findingID)
+		}
+		it.Endpoint = NormalizeFindingURL(it.Endpoint, base)
+		if it.Host == "" {
+			it.Host = extractHostFromEndpoint(it.Endpoint)
+		}
+	}
 	if assetID > 0 {
 		asset = sql.NullInt64{Int64: assetID, Valid: true}
 	}

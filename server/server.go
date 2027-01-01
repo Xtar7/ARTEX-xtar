@@ -3921,6 +3921,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	// 数据源改为 findings 表（页面编辑的名称/等级/状态与报告一致），排除误报/忽略/已合并。
 	var findings []*db.DBFinding
 	urls := map[int64][]string{}
+	bases := map[int64]string{}
 	if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 && s.m.pg != nil {
 		if fs, ferr := s.m.pg.ListFindingsForExport(db.FindingFilter{TaskID: t.ID}, nil); ferr == nil {
 			for _, f := range fs {
@@ -3930,17 +3931,27 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 				findings = append(findings, f)
 			}
 		}
+		// 补全基准（关联资产 / 已绑定流量快照 URL）：历史数据里相对路径的实例 endpoint 用它补全。
+		ids := make([]int64, 0, len(findings))
+		for _, f := range findings {
+			ids = append(ids, f.ID)
+		}
+		bases = s.m.pg.FindingURLBases(ids)
 		// 每个漏洞的全部实例 URL（主实例在前，同族实例依次追加；report 内去重）。
-		if rows, qerr := s.m.pg.Query(`SELECT i.finding_id, i.endpoint
+		if rows, qerr := s.m.pg.Query(`SELECT i.finding_id, i.endpoint, i.host
 FROM finding_instances i
 JOIN findings f ON f.id=i.finding_id
 WHERE f.task_id=$1 AND COALESCE(i.endpoint,'') <> ''
 ORDER BY i.id`, tid); qerr == nil {
 			for rows.Next() {
 				var fid int64
-				var ep string
-				if rows.Scan(&fid, &ep) == nil {
-					if ep = db.CleanFindingURL(ep); ep != "" {
+				var ep, host string
+				if rows.Scan(&fid, &ep, &host) == nil {
+					base := strings.TrimSpace(host)
+					if base == "" {
+						base = bases[fid]
+					}
+					if ep = db.NormalizeFindingURL(ep, base); ep != "" {
 						urls[fid] = append(urls[fid], ep)
 					}
 				}
@@ -3957,7 +3968,7 @@ ORDER BY i.id`, tid); qerr == nil {
 	}
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-		AssetCounts: counts, Findings: findings, FindingURLs: urls,
+		AssetCounts: counts, Findings: findings, FindingURLs: urls, URLBases: bases,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)

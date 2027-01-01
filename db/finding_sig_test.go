@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"strconv"
 	"testing"
 )
 
@@ -77,6 +78,120 @@ func TestCleanFindingURL(t *testing.T) {
 	// 带方法前缀的完整 URL 也应能取到 host。
 	if h := extractHostFromEndpoint("GET https://api.example.com/v5/x"); h != "api.example.com" {
 		t.Fatalf("extractHostFromEndpoint: got %q", h)
+	}
+}
+
+func TestNormalizeFindingURL(t *testing.T) {
+	cases := []struct{ raw, base, want string }{
+		// 完整 URL 原样保留（含去方法前缀）
+		{"GET https://api.example.com/v5/x?a=1", "", "https://api.example.com/v5/x?a=1"},
+		{"https://api.example.com/v5/x#frag", "http://other.example.com", "https://api.example.com/v5/x"},
+		// 协议相对
+		{"//cdn.example.com/a.js", "", "https://cdn.example.com/a.js"},
+		{"//cdn.example.com/a.js", "http://site.example.com", "http://cdn.example.com/a.js"},
+		// host/path 补 scheme
+		{"api.example.com/v5/x", "", "https://api.example.com/v5/x"},
+		{"10.0.0.1:8080/api", "", "https://10.0.0.1:8080/api"},
+		{"localhost:3000/a", "", "https://localhost:3000/a"},
+		// 纯路径用 base 补全：base 为 host / 完整 URL
+		{"/v5/user/pwd/findByEmail", "api.example.com", "https://api.example.com/v5/user/pwd/findByEmail"},
+		{"POST /v5/user/pwd/findByEmail", "https://api.example.com/base/path", "https://api.example.com/v5/user/pwd/findByEmail"},
+		{"/v5/x", "http://10.0.0.1:8080", "http://10.0.0.1:8080/v5/x"},
+		// 无 base 时保留路径，不编造
+		{"/v5/x", "", "/v5/x"},
+		{"GET /v5/x", "", "/v5/x"},
+		// 无前导斜杠的相对路径
+		{"v5/user/pwd", "api.example.com", "https://api.example.com/v5/user/pwd"},
+		{"v5/user/pwd", "", "v5/user/pwd"},
+		// 尾部标点清理
+		{"/v5/x。", "api.example.com", "https://api.example.com/v5/x"},
+		{"", "api.example.com", ""},
+	}
+	for _, c := range cases {
+		if got := NormalizeFindingURL(c.raw, c.base); got != c.want {
+			t.Fatalf("NormalizeFindingURL(%q, %q) = %q, want %q", c.raw, c.base, got, c.want)
+		}
+	}
+}
+
+func TestFindingURLCompletion(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	tk, err := d.CreateTask("URL 补全测试", "目标", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tk.ID)
+	es := d.Exploration(tk.ExplorationID)
+	ctx := context.Background()
+
+	// 关联资产作为补全基准
+	assetID, err := d.Assets().UpsertEndpoint(UpsertEndpointReq{URL: "https://api.example.com/v5/seed", Method: "GET", TaskID: tk.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 主实例：endpoint 只给相对路径 → 用关联资产 url 的 origin 补全
+	rec, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: tk.ID, VulnClass: "IDOR", Severity: "high", Summary: "s", Evidence: "poc",
+		AssetIDs: []int64{assetID}, Endpoint: "POST /v5/attachment/1/download",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ep, host string
+	if err := d.QueryRow(`SELECT endpoint, host FROM finding_instances WHERE finding_id=$1 ORDER BY id LIMIT 1`, rec.FindingID).Scan(&ep, &host); err != nil {
+		t.Fatal(err)
+	}
+	if ep != "https://api.example.com/v5/attachment/1/download" || host != "api.example.com" {
+		t.Fatalf("primary instance not completed: endpoint=%q host=%q", ep, host)
+	}
+	// 追加实例：给 host → 补全并回填 host
+	inst, err := d.AppendFindingInstance(ctx, tk.ID, rec.FindingID, "api-passport-sg.example.com", "POST /v5/attachment/2/download", "", 0, "sg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inst.Endpoint != "https://api-passport-sg.example.com/v5/attachment/2/download" || inst.Host != "api-passport-sg.example.com" {
+		t.Fatalf("appended instance not completed: %+v", inst)
+	}
+	// 历史数据：库里仍是带方法前缀的相对路径 + host → 读取时补全
+	if _, err := d.Exec(`UPDATE finding_instances SET endpoint='GET /v5/legacy', host='legacy.example.com' WHERE id=$1`, inst.ID); err != nil {
+		t.Fatal(err)
+	}
+	list, err := d.ListFindingInstances(ctx, rec.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, it := range list {
+		if it.ID == inst.ID {
+			found = true
+			if it.Endpoint != "https://legacy.example.com/v5/legacy" {
+				t.Fatalf("legacy instance endpoint not completed: %q", it.Endpoint)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("appended instance missing from list")
+	}
+	// 详情/导出读取：主实例 endpoint 已补全
+	f, err := d.GetFinding(rec.FindingID)
+	if err != nil || f == nil {
+		t.Fatalf("GetFinding: %v %v", f, err)
+	}
+	if f.Endpoint != "https://api.example.com/v5/attachment/1/download" {
+		t.Fatalf("GetFinding endpoint not completed: %q", f.Endpoint)
+	}
+	exported, err := d.ListFindingsForExport(FindingFilter{TaskID: strconv.FormatInt(tk.ID, 10)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ef := range exported {
+		if ef.ID == rec.FindingID && ef.Endpoint != "https://api.example.com/v5/attachment/1/download" {
+			t.Fatalf("export endpoint not completed: %q", ef.Endpoint)
+		}
 	}
 }
 
