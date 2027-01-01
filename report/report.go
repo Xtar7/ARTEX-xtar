@@ -19,9 +19,13 @@ type Input struct {
 	GeneratedAt time.Time
 	AssetCounts map[string]int
 	Findings    []*db.Node
+	// FindingURLs 按 finding 节点 id 提供漏洞 URL（来自 findings/finding_instances，
+	// 节点 payload 里没有时用它兜底；键是 exploration_nodes.id）。
+	FindingURLs map[int64]string
 }
 
 type findingView struct {
+	URL       string
 	VulnClass string
 	Name      string
 	Severity  string
@@ -35,12 +39,18 @@ func parseFinding(n *db.Node) findingView {
 		Name      string `json:"name"`
 		Severity  string `json:"severity"`
 		Summary   string `json:"summary"`
+		Endpoint  string `json:"endpoint"`
+		URL       string `json:"url"`
 		Evidence  struct {
 			PoC string `json:"poc"`
 		} `json:"evidence"`
 	}
 	_ = json.Unmarshal(n.Payload, &p)
-	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC}
+	url := strings.TrimSpace(p.URL)
+	if url == "" {
+		url = strings.TrimSpace(p.Endpoint)
+	}
+	return findingView{URL: url, VulnClass: p.VulnClass, Name: p.Name, Severity: p.Severity, Summary: p.Summary, PoC: p.Evidence.PoC}
 }
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
@@ -76,14 +86,29 @@ func Markdown(in Input) string {
 	} else {
 		fs := make([]findingView, 0, len(in.Findings))
 		for _, n := range in.Findings {
-			fs = append(fs, parseFinding(n))
+			fv := parseFinding(n)
+			if fv.URL == "" && in.FindingURLs != nil {
+				fv.URL = strings.TrimSpace(in.FindingURLs[n.ID])
+			}
+			fs = append(fs, fv)
 		}
 		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
-			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
-			if f.PoC != "" {
-				fmt.Fprintf(&b, "**PoC / 证据：**\n\n```\n%s\n```\n\n", f.PoC)
+			urlText := strings.TrimSpace(f.URL)
+			if urlText != "" {
+				urlText = "`" + strings.ReplaceAll(urlText, "`", "%60") + "`"
+			} else {
+				urlText = "—"
+			}
+			fmt.Fprintf(&b, "- **漏洞 URL**：%s\n\n", urlText)
+			b.WriteString("**概述：**\n\n")
+			fmt.Fprintf(&b, "%s\n\n", nz(strings.TrimSpace(f.Summary), "—"))
+			b.WriteString("**发现/复现步骤【POC】：**\n\n")
+			if poc := strings.TrimSpace(f.PoC); poc != "" {
+				fmt.Fprintf(&b, "```\n%s\n```\n\n", poc)
+			} else {
+				b.WriteString("（暂无）\n\n")
 			}
 		}
 	}

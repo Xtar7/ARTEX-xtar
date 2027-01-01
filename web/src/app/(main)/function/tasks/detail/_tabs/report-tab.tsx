@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { CheckIcon, CopyIcon, DownloadIcon, FileTextIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, DownloadIcon, FileTextIcon, RefreshCwIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Markdown } from "@/components/markdown";
@@ -15,6 +15,7 @@ import { copyText } from "@/lib/utils";
 export function ReportTab({ taskId, taskName }: { taskId: string; taskName?: string }) {
   const [report, setReport] = React.useState<string>("");
   const [loading, setLoading] = React.useState(true);
+  const [refreshing, setRefreshing] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
 
   React.useEffect(() => {
@@ -35,6 +36,20 @@ export function ReportTab({ taskId, taskName }: { taskId: string; taskName?: str
       active = false;
     };
   }, [taskId]);
+
+  // 手动刷新：重新请求 /api/report（服务端按当前漏洞/证据即时渲染，不调用 LLM、不消耗 token）。
+  async function refresh() {
+    setRefreshing(true);
+    try {
+      const text = await api.report(taskId);
+      setReport(text);
+      toast.success("报告已刷新");
+    } catch (e) {
+      toast.error("刷新失败：" + (e as Error).message);
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   async function copy() {
     if (!report) return;
@@ -86,6 +101,9 @@ export function ReportTab({ taskId, taskName }: { taskId: string; taskName?: str
           <FileTextIcon className="size-4" /> 渗透测试报告（Markdown）
         </CardTitle>
         <div className="flex gap-2">
+          <Button size="sm" variant="outline" onClick={() => void refresh()} disabled={loading || refreshing}>
+            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> 刷新
+          </Button>
           {report && (
             <>
               <Button size="sm" variant="outline" onClick={copy}>

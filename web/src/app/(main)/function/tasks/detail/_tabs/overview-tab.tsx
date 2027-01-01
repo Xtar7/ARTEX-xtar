@@ -77,10 +77,9 @@ const SCOPE_KIND_LABELS: Record<TaskScopeRow["kind"], string> = {
 };
 
 // 测试范围列表折叠后保留的行数。超过这个数才出现「展开其余 N 条」。
-const SCOPE_PREVIEW = 6;
-// 目标管理 / 漏洞族列表折叠后保留的行数（与任务描述、测试范围同一套渐隐 + 展开/收起交互）。
-const GOAL_PREVIEW = 4;
-const FAMILY_PREVIEW = 5;
+// 总览页各列表（测试范围 / 目标管理 / 操作约束 / 任务级资产拦截 / LLM Token 用量 / 漏洞族）
+// 统一折叠阈值：超过 6 条才截断，默认只露前 6 条（与任务描述同一套渐隐 + 展开/收起交互）。
+const LIST_PREVIEW = 6;
 
 const SCOPE_SOURCE_LABELS: Record<TaskScopeRow["source"], string> = {
   auto: "自动",
@@ -147,8 +146,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editingGoalId, setEditingGoalId] = React.useState<string | null>(null);
   const [editText, setEditText] = React.useState("");
   const [editVuln, setEditVuln] = React.useState("");
-  // 目标列表 / 漏洞族列表默认只露前几条，超出部分用「展开其余 N 条」放出。
+  // 各列表默认只露前 6 条，超出部分用「展开其余 N 条」放出。
   const [goalExpanded, setGoalExpanded] = React.useState(false);
+  const [constraintExpanded, setConstraintExpanded] = React.useState(false);
+  const [tokenExpanded, setTokenExpanded] = React.useState(false);
   const [familyExpanded, setFamilyExpanded] = React.useState(false);
   // 约束管理：约束列表 + 新增表单 + 行内编辑状态。
   const [constraints, setConstraints] = React.useState<TaskConstraint[]>([]);
@@ -260,6 +261,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       await api.addConstraint(taskId, text, conKind);
       setConText("");
+      // 新条目排在末尾，折叠状态下会落在可见区外，添加后直接展开让人看到结果。
+      setConstraintExpanded(true);
       await loadConstraints();
     } catch (e) {
       setConErr(e instanceof Error ? e.message : "添加失败");
@@ -446,20 +449,28 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const taskFindings = findings.filter((f) => f.task_id === taskId);
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   // 测试范围列表的折叠：超过 6 条才截断，默认只露前 6 条。
-  const scopeCollapsible = scope.length > SCOPE_PREVIEW;
+  const scopeCollapsible = scope.length > LIST_PREVIEW;
   const scopeCollapsed = scopeCollapsible && !scopeExpanded;
-  const visibleScope = scopeCollapsed ? scope.slice(0, SCOPE_PREVIEW) : scope;
-  // 目标列表折叠：超过 4 条才截断。
-  const goalsCollapsible = goals.length > GOAL_PREVIEW;
+  const visibleScope = scopeCollapsed ? scope.slice(0, LIST_PREVIEW) : scope;
+  // 目标列表折叠：超过 6 条才截断。
+  const goalsCollapsible = goals.length > LIST_PREVIEW;
   const goalsCollapsed = goalsCollapsible && !goalExpanded;
-  const visibleGoals = goalsCollapsed ? goals.slice(0, GOAL_PREVIEW) : goals;
-  // 漏洞族折叠：按 active / finding 排序后，超过 5 族才截断。
+  const visibleGoals = goalsCollapsed ? goals.slice(0, LIST_PREVIEW) : goals;
+  // 操作约束折叠：超过 6 条才截断。
+  const constraintsCollapsible = constraints.length > LIST_PREVIEW;
+  const constraintsCollapsed = constraintsCollapsible && !constraintExpanded;
+  const visibleConstraints = constraintsCollapsed ? constraints.slice(0, LIST_PREVIEW) : constraints;
+  // LLM Token 按模型明细折叠：超过 6 个模型才截断。
+  const tokensCollapsible = modelTokens.length > LIST_PREVIEW;
+  const tokensCollapsed = tokensCollapsible && !tokenExpanded;
+  const visibleModelTokens = tokensCollapsed ? modelTokens.slice(0, LIST_PREVIEW) : modelTokens;
+  // 漏洞族折叠：按 active / finding 排序后，超过 6 族才截断。
   const familyEntries = families
     ? Object.entries(families.stats).sort((a, b) => b[1].open - a[1].open || b[1].findings - a[1].findings)
     : [];
-  const familiesCollapsible = familyEntries.length > FAMILY_PREVIEW;
+  const familiesCollapsible = familyEntries.length > LIST_PREVIEW;
   const familiesCollapsed = familiesCollapsible && !familyExpanded;
-  const visibleFamilies = familiesCollapsed ? familyEntries.slice(0, FAMILY_PREVIEW) : familyEntries;
+  const visibleFamilies = familiesCollapsed ? familyEntries.slice(0, LIST_PREVIEW) : familyEntries;
   // token 合计（跨全部模型），用于卡片头部总览。
   const tokenTotals = modelTokens.reduce(
     (acc, m) => {
@@ -617,7 +628,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               {goalsCollapsible && (
                 <ExpandToggle
                   collapsed={goalsCollapsed}
-                  collapsedLabel={`展开其余 ${goals.length - GOAL_PREVIEW} 条`}
+                  collapsedLabel={`展开其余 ${goals.length - LIST_PREVIEW} 条`}
                   onToggle={() => setGoalExpanded((value) => !value)}
                 />
               )}
@@ -673,79 +684,91 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           {/* 约束列表 */}
           {constraints.length > 0 ? (
             <div className="flex flex-col gap-1.5">
-              {constraints.map((c) =>
-                editingConId === c.id ? (
-                  <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
-                    <NativeSelect
-                      size="sm"
-                      value={editConKind}
-                      onChange={(e) => setEditConKind(e.target.value as TaskConstraint["kind"])}
-                    >
-                      <NativeSelectOption value="deny">禁止</NativeSelectOption>
-                      <NativeSelectOption value="allow">允许</NativeSelectOption>
-                    </NativeSelect>
-                    <Input
-                      className="h-7 min-w-56 flex-1 text-sm"
-                      value={editConText}
-                      onChange={(e) => setEditConText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void saveEditConstraint(c);
-                        if (e.key === "Escape") cancelEditConstraint();
-                      }}
-                      disabled={conBusy}
-                      autoFocus
-                    />
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy || !editConText.trim()}
-                      onClick={() => void saveEditConstraint(c)}
-                    >
-                      <CheckIcon className="size-3.5 text-emerald-500" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy}
-                      onClick={cancelEditConstraint}
-                    >
-                      <XIcon className="size-3.5" />
-                    </Button>
-                  </div>
-                ) : (
-                  <div key={c.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
-                        c.kind === "allow"
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                          : "bg-red-500/15 text-red-600 dark:text-red-400"
-                      }`}
-                    >
-                      {c.kind === "allow" ? "允许" : "禁止"}
-                    </span>
-                    <span className="min-w-0 flex-1 break-words">{c.text}</span>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy}
-                      onClick={() => startEditConstraint(c)}
-                    >
-                      <PencilIcon className="size-3.5" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={conBusy}
-                      onClick={() => void removeConstraint(c)}
-                    >
-                      <Trash2Icon className="size-3.5 text-red-500" />
-                    </Button>
-                  </div>
-                ),
+              <div className="relative">
+                <div className="flex flex-col gap-1.5">
+                  {visibleConstraints.map((c) =>
+                    editingConId === c.id ? (
+                      <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
+                        <NativeSelect
+                          size="sm"
+                          value={editConKind}
+                          onChange={(e) => setEditConKind(e.target.value as TaskConstraint["kind"])}
+                        >
+                          <NativeSelectOption value="deny">禁止</NativeSelectOption>
+                          <NativeSelectOption value="allow">允许</NativeSelectOption>
+                        </NativeSelect>
+                        <Input
+                          className="h-7 min-w-56 flex-1 text-sm"
+                          value={editConText}
+                          onChange={(e) => setEditConText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void saveEditConstraint(c);
+                            if (e.key === "Escape") cancelEditConstraint();
+                          }}
+                          disabled={conBusy}
+                          autoFocus
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy || !editConText.trim()}
+                          onClick={() => void saveEditConstraint(c)}
+                        >
+                          <CheckIcon className="size-3.5 text-emerald-500" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy}
+                          onClick={cancelEditConstraint}
+                        >
+                          <XIcon className="size-3.5" />
+                        </Button>
+                      </div>
+                    ) : (
+                      <div key={c.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
+                            c.kind === "allow"
+                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                              : "bg-red-500/15 text-red-600 dark:text-red-400"
+                          }`}
+                        >
+                          {c.kind === "allow" ? "允许" : "禁止"}
+                        </span>
+                        <span className="min-w-0 flex-1 break-words">{c.text}</span>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy}
+                          onClick={() => startEditConstraint(c)}
+                        >
+                          <PencilIcon className="size-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={conBusy}
+                          onClick={() => void removeConstraint(c)}
+                        >
+                          <Trash2Icon className="size-3.5 text-red-500" />
+                        </Button>
+                      </div>
+                    ),
+                  )}
+                </div>
+                {constraintsCollapsed && <ClampFade />}
+              </div>
+              {constraintsCollapsible && (
+                <ExpandToggle
+                  collapsed={constraintsCollapsed}
+                  collapsedLabel={`展开其余 ${constraints.length - LIST_PREVIEW} 条`}
+                  onToggle={() => setConstraintExpanded((value) => !value)}
+                />
               )}
             </div>
           ) : (
@@ -825,37 +848,47 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                   </span>
                 </span>
               </div>
-              {/* 按模型明细表 */}
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="text-muted-foreground border-b text-left text-xs">
-                      <th className="py-1.5 pr-3 font-medium">模型</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">调用</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">输入</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">输出</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">缓存读</th>
-                      <th className="py-1.5 text-right font-medium">命中率</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {modelTokens.map((m) => (
-                      <tr key={m.model} className="border-b last:border-0">
-                        <td className="max-w-[16rem] truncate py-1.5 pr-3 font-mono text-xs" title={m.model}>
-                          {m.model}
-                        </td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{m.calls}</td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.input_tokens)}</td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.output_tokens)}</td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.cache_read_tokens)}</td>
-                        <td className="py-1.5 text-right tabular-nums text-emerald-500">
-                          {cacheHitRate(m.cache_read_tokens, m.input_tokens)}
-                        </td>
+              {/* 按模型明细表（超过 6 个模型折叠） */}
+              <div className="relative">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="text-muted-foreground border-b text-left text-xs">
+                        <th className="py-1.5 pr-3 font-medium">模型</th>
+                        <th className="py-1.5 pr-3 text-right font-medium">调用</th>
+                        <th className="py-1.5 pr-3 text-right font-medium">输入</th>
+                        <th className="py-1.5 pr-3 text-right font-medium">输出</th>
+                        <th className="py-1.5 pr-3 text-right font-medium">缓存读</th>
+                        <th className="py-1.5 text-right font-medium">命中率</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {visibleModelTokens.map((m) => (
+                        <tr key={m.model} className="border-b last:border-0">
+                          <td className="max-w-[16rem] truncate py-1.5 pr-3 font-mono text-xs" title={m.model}>
+                            {m.model}
+                          </td>
+                          <td className="py-1.5 pr-3 text-right tabular-nums">{m.calls}</td>
+                          <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.input_tokens)}</td>
+                          <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.output_tokens)}</td>
+                          <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.cache_read_tokens)}</td>
+                          <td className="py-1.5 text-right tabular-nums text-emerald-500">
+                            {cacheHitRate(m.cache_read_tokens, m.input_tokens)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {tokensCollapsed && <ClampFade />}
               </div>
+              {tokensCollapsible && (
+                <ExpandToggle
+                  collapsed={tokensCollapsed}
+                  collapsedLabel={`展开其余 ${modelTokens.length - LIST_PREVIEW} 个模型`}
+                  onToggle={() => setTokenExpanded((value) => !value)}
+                />
+              )}
             </>
           ) : (
             <p className="text-muted-foreground text-sm">暂无 LLM 用量（任务尚未产生调用，或记录仍在写入）。</p>
@@ -950,7 +983,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               {scopeCollapsible && (
                 <ExpandToggle
                   collapsed={scopeCollapsed}
-                  collapsedLabel={`展开其余 ${scope.length - SCOPE_PREVIEW} 条`}
+                  collapsedLabel={`展开其余 ${scope.length - LIST_PREVIEW} 条`}
                   onToggle={() => setScopeExpanded((value) => !value)}
                 />
               )}
@@ -998,7 +1031,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             {familiesCollapsible && (
               <ExpandToggle
                 collapsed={familiesCollapsed}
-                collapsedLabel={`展开其余 ${familyEntries.length - FAMILY_PREVIEW} 族`}
+                collapsedLabel={`展开其余 ${familyEntries.length - LIST_PREVIEW} 族`}
                 onToggle={() => setFamilyExpanded((value) => !value)}
               />
             )}
@@ -1182,6 +1215,7 @@ const TASK_RULE_KIND_LABEL: Record<AssetInterceptKind, string> = Object.fromEntr
 // 列表 + 新增 + 行内编辑 + 删除 + 启用开关。规则仅本任务生效，不进全局表。
 function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   const [rules, setRules] = React.useState<AssetInterceptRule[]>([]);
+  const [rulesExpanded, setRulesExpanded] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [err, setErr] = React.useState("");
   const [newAction, setNewAction] = React.useState<"block" | "allow">("block");
@@ -1220,6 +1254,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
       });
       setNewPattern("");
       setNewNote("");
+      // 新规则排在末尾，折叠状态下会落在可见区外，添加后直接展开让人看到结果。
+      setRulesExpanded(true);
       await load();
     } catch (e) {
       setErr((e as Error).message);
@@ -1324,105 +1360,119 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           </Button>
           {err && <span className="text-xs text-red-500">{err}</span>}
         </div>
-        {/* 规则列表 */}
+        {/* 规则列表（超过 6 条折叠） */}
         {rules.length > 0 ? (
           <div className="flex flex-col gap-1.5">
-            {rules.map((r) =>
-              editId === r.id ? (
-                <div key={r.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
-                  <NativeSelect
-                    size="sm"
-                    value={editAction}
-                    onChange={(e) => setEditAction(e.target.value as "block" | "allow")}
-                  >
-                    <NativeSelectOption value="block">拦截</NativeSelectOption>
-                    <NativeSelectOption value="allow">允许</NativeSelectOption>
-                  </NativeSelect>
-                  <NativeSelect
-                    size="sm"
-                    value={editKind}
-                    onChange={(e) => setEditKind(e.target.value as AssetInterceptKind)}
-                  >
-                    {TASK_RULE_KIND_OPTIONS.map((o) => (
-                      <NativeSelectOption key={o.value} value={o.value}>
-                        {o.label}
-                      </NativeSelectOption>
-                    ))}
-                  </NativeSelect>
-                  <Input
-                    className="h-7 min-w-56 flex-1 text-sm"
-                    value={editPattern}
-                    onChange={(e) => setEditPattern(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void saveEdit(r);
-                      if (e.key === "Escape") setEditId(null);
-                    }}
-                    disabled={busy}
-                    autoFocus
-                  />
-                  <Input
-                    className="h-7 w-36 text-sm"
-                    placeholder="备注(可选)"
-                    value={editNote}
-                    onChange={(e) => setEditNote(e.target.value)}
-                    disabled={busy}
-                  />
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 shrink-0 px-1.5"
-                    disabled={busy || !editPattern.trim()}
-                    onClick={() => void saveEdit(r)}
-                  >
-                    <CheckIcon className="size-3.5 text-emerald-500" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 shrink-0 px-1.5"
-                    disabled={busy}
-                    onClick={() => setEditId(null)}
-                  >
-                    <XIcon className="size-3.5" />
-                  </Button>
-                </div>
-              ) : (
-                <div key={r.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                  <span
-                    className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
-                      r.action === "allow"
-                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                        : "bg-red-500/15 text-red-600 dark:text-red-400"
-                    }`}
-                  >
-                    {r.action === "allow" ? "允许" : "拦截"}
-                  </span>
-                  <span className="text-muted-foreground shrink-0 text-xs">{TASK_RULE_KIND_LABEL[r.kind]}</span>
-                  <code className="bg-muted min-w-0 flex-1 truncate rounded px-1.5 py-0.5 text-xs">{r.pattern}</code>
-                  {r.note && (
-                    <span className="text-muted-foreground max-w-[120px] shrink-0 truncate text-xs">{r.note}</span>
-                  )}
-                  <Switch checked={r.enabled} onCheckedChange={() => void toggle(r)} />
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 shrink-0 px-1.5"
-                    disabled={busy}
-                    onClick={() => startEdit(r)}
-                  >
-                    <PencilIcon className="size-3.5" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 shrink-0 px-1.5"
-                    disabled={busy}
-                    onClick={() => void remove(r)}
-                  >
-                    <Trash2Icon className="size-3.5 text-red-500" />
-                  </Button>
-                </div>
-              ),
+            <div className="relative">
+              <div className="flex flex-col gap-1.5">
+                {rules.slice(0, rulesExpanded ? rules.length : LIST_PREVIEW).map((r) =>
+                  editId === r.id ? (
+                    <div key={r.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
+                      <NativeSelect
+                        size="sm"
+                        value={editAction}
+                        onChange={(e) => setEditAction(e.target.value as "block" | "allow")}
+                      >
+                        <NativeSelectOption value="block">拦截</NativeSelectOption>
+                        <NativeSelectOption value="allow">允许</NativeSelectOption>
+                      </NativeSelect>
+                      <NativeSelect
+                        size="sm"
+                        value={editKind}
+                        onChange={(e) => setEditKind(e.target.value as AssetInterceptKind)}
+                      >
+                        {TASK_RULE_KIND_OPTIONS.map((o) => (
+                          <NativeSelectOption key={o.value} value={o.value}>
+                            {o.label}
+                          </NativeSelectOption>
+                        ))}
+                      </NativeSelect>
+                      <Input
+                        className="h-7 min-w-56 flex-1 text-sm"
+                        value={editPattern}
+                        onChange={(e) => setEditPattern(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void saveEdit(r);
+                          if (e.key === "Escape") setEditId(null);
+                        }}
+                        disabled={busy}
+                        autoFocus
+                      />
+                      <Input
+                        className="h-7 w-36 text-sm"
+                        placeholder="备注(可选)"
+                        value={editNote}
+                        onChange={(e) => setEditNote(e.target.value)}
+                        disabled={busy}
+                      />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5"
+                        disabled={busy || !editPattern.trim()}
+                        onClick={() => void saveEdit(r)}
+                      >
+                        <CheckIcon className="size-3.5 text-emerald-500" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5"
+                        disabled={busy}
+                        onClick={() => setEditId(null)}
+                      >
+                        <XIcon className="size-3.5" />
+                      </Button>
+                    </div>
+                  ) : (
+                    <div key={r.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
+                          r.action === "allow"
+                            ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                            : "bg-red-500/15 text-red-600 dark:text-red-400"
+                        }`}
+                      >
+                        {r.action === "allow" ? "允许" : "拦截"}
+                      </span>
+                      <span className="text-muted-foreground shrink-0 text-xs">{TASK_RULE_KIND_LABEL[r.kind]}</span>
+                      <code className="bg-muted min-w-0 flex-1 truncate rounded px-1.5 py-0.5 text-xs">
+                        {r.pattern}
+                      </code>
+                      {r.note && (
+                        <span className="text-muted-foreground max-w-[120px] shrink-0 truncate text-xs">{r.note}</span>
+                      )}
+                      <Switch checked={r.enabled} onCheckedChange={() => void toggle(r)} />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5"
+                        disabled={busy}
+                        onClick={() => startEdit(r)}
+                      >
+                        <PencilIcon className="size-3.5" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5"
+                        disabled={busy}
+                        onClick={() => void remove(r)}
+                      >
+                        <Trash2Icon className="size-3.5 text-red-500" />
+                      </Button>
+                    </div>
+                  ),
+                )}
+              </div>
+              {!rulesExpanded && rules.length > LIST_PREVIEW && <ClampFade />}
+            </div>
+            {rules.length > LIST_PREVIEW && (
+              <ExpandToggle
+                collapsed={!rulesExpanded}
+                collapsedLabel={`展开其余 ${rules.length - LIST_PREVIEW} 条`}
+                onToggle={() => setRulesExpanded((value) => !value)}
+              />
             )}
           </div>
         ) : (

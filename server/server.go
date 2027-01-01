@@ -3926,9 +3926,30 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 			counts[ty] = len(ns)
 		}
 	}
+	// 漏洞 URL：优先取主实例 endpoint，其次归一化路径；节点 payload 不含 URL 时用它兜底。
+	urls := map[int64]string{}
+	if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 && s.m.pg != nil {
+		rows, qerr := s.m.pg.Query(`SELECT f.node_id,
+  COALESCE(NULLIF(i.endpoint, ''), NULLIF(f.norm_path, ''), '')
+FROM findings f
+LEFT JOIN LATERAL (
+    SELECT endpoint FROM finding_instances WHERE finding_id=f.id ORDER BY id LIMIT 1
+) i ON TRUE
+WHERE f.task_id=$1 AND f.node_id IS NOT NULL`, tid)
+		if qerr == nil {
+			for rows.Next() {
+				var nid int64
+				var ep string
+				if rows.Scan(&nid, &ep) == nil && ep != "" {
+					urls[nid] = ep
+				}
+			}
+			rows.Close()
+		}
+	}
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-		AssetCounts: counts, Findings: findings,
+		AssetCounts: counts, Findings: findings, FindingURLs: urls,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)
