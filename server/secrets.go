@@ -26,10 +26,14 @@ import (
 
 const secretPlaceholder = "{{secret}}"
 
+// secretUsernamePlaceholder 是账号占位符（账号按明文展示，与密码/密钥成对使用）。
+const secretUsernamePlaceholder = "{{username}}"
+
 func (s *Server) registerSecrets(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tasks/{id}/secrets", s.listTaskSecrets)
 	mux.HandleFunc("POST /api/tasks/{id}/secrets", s.createTaskSecret)
 	mux.HandleFunc("GET /api/tasks/{id}/secrets/reveals", s.listTaskSecretReveals)
+	mux.HandleFunc("DELETE /api/tasks/{id}/secrets/reveals", s.clearTaskSecretReveals)
 	// 任务级明文导出开关：仅控制漏洞详情页复制/下载是否展开 secret_ref:#id。
 	mux.HandleFunc("PUT /api/tasks/{id}/plaintext-export", s.setTaskPlaintextExport)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/export-text", s.findingExportText)
@@ -125,6 +129,7 @@ func (s *Server) createTaskSecret(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Kind      string `json:"kind"`
 		Label     string `json:"label"`
+		Username  string `json:"username"`
 		Value     string `json:"value"`
 		AssetID   int64  `json:"asset_id"`
 		FindingID int64  `json:"finding_id"`
@@ -140,7 +145,7 @@ func (s *Server) createTaskSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	sec, _, err := s.m.pg.CreateSecret(r.Context(), key, db.SecretInput{
 		TaskID: taskID, FindingID: body.FindingID, AssetID: body.AssetID,
-		Kind: body.Kind, Label: body.Label, Value: body.Value, SourceRef: body.SourceRef,
+		Kind: body.Kind, Label: body.Label, Username: body.Username, Value: body.Value, SourceRef: body.SourceRef,
 	})
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -163,6 +168,24 @@ func (s *Server) listTaskSecretReveals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"reveals": reveals})
+}
+
+// clearTaskSecretReveals: DELETE /api/tasks/{id}/secrets/reveals
+// 显式清理本任务的查看/代发明细审计；凭据本身保留。
+func (s *Server) clearTaskSecretReveals(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSecretKey(w) {
+		return
+	}
+	taskID, ok := s.taskIDFromPath(w, r)
+	if !ok {
+		return
+	}
+	deleted, err := s.m.pg.ClearSecretReveals(r.Context(), taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": deleted})
 }
 
 // setTaskPlaintextExport: PUT /api/tasks/{id}/plaintext-export body {"enabled": bool}
@@ -467,23 +490,29 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 	if !allow.Allows(u.Hostname()) {
 		return nil, fmt.Errorf("目标 host %q 不在本任务测试资产范围内，拒绝用凭据请求；请先登记资产，或改用其它方式验证", u.Hostname())
 	}
-	headers := make(map[string]string, len(req.Headers))
-	substituted := false
-	for k, v := range req.Headers {
+	username := strings.TrimSpace(sec.Username)
+	substituted, usedUsername := false, false
+	subst := func(v string) string {
+		if strings.Contains(v, secretUsernamePlaceholder) {
+			usedUsername = true
+			v = strings.ReplaceAll(v, secretUsernamePlaceholder, username)
+		}
 		if strings.Contains(v, secretPlaceholder) {
 			substituted = true
-			headers[k] = strings.ReplaceAll(v, secretPlaceholder, value)
-		} else {
-			headers[k] = v
+			v = strings.ReplaceAll(v, secretPlaceholder, value)
 		}
+		return v
 	}
-	body := req.Body
-	if strings.Contains(body, secretPlaceholder) {
-		substituted = true
-		body = strings.ReplaceAll(body, secretPlaceholder, value)
+	headers := make(map[string]string, len(req.Headers))
+	for k, v := range req.Headers {
+		headers[k] = subst(v)
+	}
+	body := subst(req.Body)
+	if usedUsername && username == "" {
+		return nil, errors.New("该凭据未填写账号（username），无法替换 {{username}}；请先在凭据里补充账号，或改用 {{secret}}")
 	}
 	if !substituted {
-		return nil, errors.New("headers 或 body 中需包含 {{secret}} 占位符（服务端会替换为明文后发出）")
+		return nil, errors.New("headers 或 body 中需包含 {{secret}} 占位符（服务端会替换为明文后发出；账号可用 {{username}}）")
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)

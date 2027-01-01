@@ -1460,6 +1460,8 @@ CREATE TABLE IF NOT EXISTS secrets (
     UNIQUE (task_id, value_fp)
 );
 CREATE INDEX IF NOT EXISTS idx_secrets_task ON secrets(task_id, created_at DESC);
+-- 账号：明文展示，便于与密码/密钥对应（密码/密钥仍只存 value_enc 密文，列表只回掩码）。
+ALTER TABLE secrets ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS secret_reveals (
     id         BIGSERIAL PRIMARY KEY,

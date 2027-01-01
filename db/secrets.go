@@ -338,6 +338,7 @@ type Secret struct {
 	AssetID      int64      `json:"asset_id,string,omitempty"`
 	Kind         string     `json:"kind"`
 	Label        string     `json:"label"`
+	Username     string     `json:"username,omitempty"`
 	ValueFP      string     `json:"value_fp"`
 	Preview      string     `json:"preview"`
 	SourceRef    string     `json:"source_ref"`
@@ -353,6 +354,7 @@ type SecretInput struct {
 	AssetID   int64
 	Kind      string
 	Label     string
+	Username  string
 	Value     string
 	SourceRef string
 }
@@ -370,7 +372,7 @@ type SecretReveal struct {
 	At            time.Time `json:"at"`
 }
 
-const secretCols = `id, task_id, finding_id, asset_id, kind, label, value_fp, preview, source_ref, verify_status, last_used_at, created_at`
+const secretCols = `id, task_id, finding_id, asset_id, kind, label, username, value_fp, preview, source_ref, verify_status, last_used_at, created_at`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -380,7 +382,7 @@ func scanSecret(sc rowScanner) (*Secret, error) {
 	s := &Secret{}
 	var fid, aid sql.NullInt64
 	var last sql.NullTime
-	if err := sc.Scan(&s.ID, &s.TaskID, &fid, &aid, &s.Kind, &s.Label, &s.ValueFP, &s.Preview, &s.SourceRef, &s.VerifyStatus, &last, &s.CreatedAt); err != nil {
+	if err := sc.Scan(&s.ID, &s.TaskID, &fid, &aid, &s.Kind, &s.Label, &s.Username, &s.ValueFP, &s.Preview, &s.SourceRef, &s.VerifyStatus, &last, &s.CreatedAt); err != nil {
 		return nil, err
 	}
 	if fid.Valid {
@@ -420,17 +422,24 @@ func (d *DB) CreateSecret(ctx context.Context, key []byte, in SecretInput) (*Sec
 	}
 	kind := strings.TrimSpace(in.Kind)
 	label := strings.TrimSpace(in.Label)
+	username := strings.TrimSpace(in.Username)
 	sourceRef := strings.TrimSpace(in.SourceRef)
 	s := &Secret{TaskID: in.TaskID, FindingID: in.FindingID, AssetID: in.AssetID, Kind: kind, Label: label,
-		ValueFP: fp, Preview: preview, SourceRef: sourceRef, VerifyStatus: "unused"}
-	err = d.QueryRowContext(ctx, `INSERT INTO secrets(task_id,finding_id,asset_id,kind,label,value_enc,value_fp,preview,source_ref,verify_status)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'unused')
+		Username: username, ValueFP: fp, Preview: preview, SourceRef: sourceRef, VerifyStatus: "unused"}
+	err = d.QueryRowContext(ctx, `INSERT INTO secrets(task_id,finding_id,asset_id,kind,label,username,value_enc,value_fp,preview,source_ref,verify_status)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'unused')
 ON CONFLICT (task_id, value_fp) DO NOTHING
-RETURNING id, created_at`, in.TaskID, fid, aid, kind, label, enc, fp, preview, sourceRef).Scan(&s.ID, &s.CreatedAt)
+RETURNING id, created_at`, in.TaskID, fid, aid, kind, label, username, enc, fp, preview, sourceRef).Scan(&s.ID, &s.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		existing, err := scanSecret(d.QueryRowContext(ctx, `SELECT `+secretCols+` FROM secrets WHERE task_id=$1 AND value_fp=$2`, in.TaskID, fp))
 		if err != nil {
 			return nil, false, err
+		}
+		// 同值去重命中时，如果旧记录还没填账号而本次带了账号，顺手补上，便于和密码对应。
+		if existing.Username == "" && username != "" {
+			if _, uerr := d.ExecContext(ctx, `UPDATE secrets SET username=$3 WHERE id=$1 AND task_id=$2`, existing.ID, in.TaskID, username); uerr == nil {
+				existing.Username = username
+			}
 		}
 		return existing, false, nil
 	}
@@ -532,7 +541,7 @@ func (d *DB) GetSecretValue(ctx context.Context, key []byte, taskID, id int64) (
 	var fid, aid sql.NullInt64
 	var last sql.NullTime
 	err := d.QueryRowContext(ctx, `SELECT `+secretCols+`, value_enc FROM secrets WHERE id=$1 AND task_id=$2`, id, taskID).
-		Scan(&s.ID, &s.TaskID, &fid, &aid, &s.Kind, &s.Label, &s.ValueFP, &s.Preview, &s.SourceRef, &s.VerifyStatus, &last, &s.CreatedAt, &enc)
+		Scan(&s.ID, &s.TaskID, &fid, &aid, &s.Kind, &s.Label, &s.Username, &s.ValueFP, &s.Preview, &s.SourceRef, &s.VerifyStatus, &last, &s.CreatedAt, &enc)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, ErrSecretNotFound
 	}
@@ -617,6 +626,18 @@ WHERE r.task_id=$1 OR (r.task_id IS NULL AND s.task_id=$1) ORDER BY r.id DESC LI
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// ClearSecretReveals 显式清理本任务的全部查看/代发明细审计，返回删除条数。
+// 仅删除 secret_reveals；凭据本身与其它任务的数据不受影响。
+func (d *DB) ClearSecretReveals(ctx context.Context, taskID int64) (int64, error) {
+	res, err := d.ExecContext(ctx, `DELETE FROM secret_reveals r
+WHERE r.task_id=$1
+   OR (r.task_id IS NULL AND EXISTS (SELECT 1 FROM secrets s WHERE s.id=r.secret_id AND s.task_id=$1))`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // MarkSecretUsed 记录 use_secret 使用结果（verify_status + last_used_at）。

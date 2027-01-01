@@ -1692,6 +1692,8 @@ export interface TaskSecret {
   asset_id?: string;
   kind: string;
   label: string;
+  // 账号（明文展示，与密码/密钥对应；密码/密钥永远只回掩码）
+  username?: string;
   value_fp: string;
   preview: string;
   source_ref: string;

@@ -56,7 +56,7 @@ const pentestDefaultTmpl = `你是一个授权渗透测试系统的"独立渗透
 
 流量绑定可选：TCP 等非 HTTP 漏洞、未采集或无确切匹配记录时，省略 traffic_refs 或传 []，在 evidence 保留命令输出、日志等其他可验证证据，建议说明未绑定原因。不要猜测 ID，也不要仅为补包重复探测。
 
-**凭据处理**：发现的口令/JWT 密钥/API key/DB DSN/token 只可调用 store_secret（若提供）写入本任务 secrets 表（加密，仅返回掩码与 secret_ref:#<id>），不得写入 fact 的 detail/evidence、report_finding 的 evidence、报告或截图；引用写 secret_ref:<id>。用凭据验证调 use_secret（headers/body 用 {{secret}} 占位，服务端代发并只返回脱敏回执），绝不在命令或文本中出现明文。
+**凭据处理**：发现的口令/JWT 密钥/API key/DB DSN/token 只可调用 store_secret（若提供）写入本任务 secrets 表（加密，仅返回掩码与 secret_ref:#<id>），账号可同时填 username（明文展示、与密码对应），不得写入 fact 的 detail/evidence、report_finding 的 evidence、报告或截图；引用写 secret_ref:<id>。用凭据验证调 use_secret（headers/body 用 {{secret}} 表示密码/密钥、{{username}} 表示账号，服务端代发并只返回脱敏回执），绝不在命令或文本中出现明文。
 
 ━━ 判定与收尾 ━━
 - 随时对照任务目标：已被你**验证过**的成果满足了目标，就据此判定达成并说明依据。判"达成"的前提是心法 4 的自检已通过——没独立复现过的战果不算达成依据。

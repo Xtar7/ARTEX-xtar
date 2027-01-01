@@ -713,6 +713,16 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		}
 		result.LLMRecordsDeleted, _ = res.RowsAffected()
 	}
+	// 凭据库随任务一并清理：先删审计（含历史 task_id 为空的旧记录），再删凭据本身，
+	// 不依赖外键是否带 CASCADE（历史库迁移可能未补外键）。
+	if _, err := tx.Exec(`DELETE FROM secret_reveals r
+WHERE r.task_id=$1
+   OR (r.task_id IS NULL AND EXISTS (SELECT 1 FROM secrets s WHERE s.id=r.secret_id AND s.task_id=$1))`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM secrets WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
 	// llm_usage (the token metering ledger) is intentionally NOT deleted with the
 	// task — it is kept as historical accounting even after the task is gone.
 	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {

@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/Xtar7/ARTEX-xtar/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Xtar7/ARTEX-xtar/db"
 )
 
 // SecretService 是秘密库在工具层的抽象，由 host（server）实现：
@@ -57,7 +57,7 @@ func (t *ToolSet) secretsTaskID() int64 {
 
 func (t *ToolSet) listSecrets() actool.CoreTool {
 	return readTool("list_secrets",
-		"列出本任务 secrets 表里的凭据元信息（id/label/kind/preview/verify_status/source_ref）。永远只返回掩码，不含明文；验证时用 use_secret(secret_id,...) 由服务端代发请求。",
+		"列出本任务 secrets 表里的凭据元信息（id/label/kind/username/preview/verify_status/source_ref）。账号 username 为明文展示，密码/密钥永远只返回掩码；验证时用 use_secret(secret_id,...) 由服务端代发请求。",
 		obj(map[string]any{}),
 		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 			if t.secrets == nil {
@@ -74,7 +74,7 @@ func (t *ToolSet) listSecrets() actool.CoreTool {
 			out := make([]map[string]any, 0, len(list))
 			for _, s := range list {
 				out = append(out, map[string]any{
-					"id": s.ID, "label": s.Label, "kind": s.Kind, "preview": s.Preview,
+					"id": s.ID, "label": s.Label, "kind": s.Kind, "username": s.Username, "preview": s.Preview,
 					"verify_status": s.VerifyStatus, "source_ref": s.SourceRef,
 					"finding_id": s.FindingID, "asset_id": s.AssetID,
 				})
@@ -87,9 +87,10 @@ func (t *ToolSet) storeSecret() actool.CoreTool {
 	return writeTool("store_secret",
 		"把发现的凭据（口令/JWT 密钥/API key/DB DSN/token 等）写入本任务 secrets 表（加密存储，仅返回掩码）。凭据只可写入本工具，不得写入 record_fact 的 detail/evidence、report_finding 的 evidence、报告或截图；引用时写 secret_ref:#<id>。",
 		obj(map[string]any{
-			"value":      str("凭据明文（必填；只进 secrets 表，不会再返回）"),
+			"value":      str("凭据明文（必填；密码/密钥/token 等，只进 secrets 表，不会再返回）"),
 			"kind":       str("类型：password | jwt_secret | api_key | db_dsn | token | other"),
-			"label":      str("人读名，如「srmwebapi 口令」"),
+			"label":      str("人读名，如「srmwebapi 管理员账号」"),
+			"username":   str("可选：账号（明文展示，与密码对应；use_secret 可用 {{username}} 占位符引用）"),
 			"asset_id":   idp("关联资产 id（可选）"),
 			"source_ref": str("来源引用（可选），如 finding #12 | config 第 42 行"),
 		}, "value"),
@@ -105,6 +106,7 @@ func (t *ToolSet) storeSecret() actool.CoreTool {
 				Value     string          `json:"value"`
 				Kind      string          `json:"kind"`
 				Label     string          `json:"label"`
+				Username  string          `json:"username"`
 				AssetID   json.RawMessage `json:"asset_id"`
 				SourceRef string          `json:"source_ref"`
 			}
@@ -112,14 +114,14 @@ func (t *ToolSet) storeSecret() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			s, created, err := t.secrets.Store(ctx, taskID, db.SecretInput{
-				TaskID: taskID, Kind: a.Kind, Label: a.Label, Value: a.Value,
+				TaskID: taskID, Kind: a.Kind, Label: a.Label, Username: a.Username, Value: a.Value,
 				AssetID: pid(a.AssetID), SourceRef: a.SourceRef,
 			})
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return jsonResult(map[string]any{
-				"id": s.ID, "label": s.Label, "kind": s.Kind, "preview": s.Preview,
+				"id": s.ID, "label": s.Label, "kind": s.Kind, "username": s.Username, "preview": s.Preview,
 				"verify_status": s.VerifyStatus, "created": created,
 				"secret_ref": fmt.Sprintf("secret_ref:#%d", s.ID),
 			})
@@ -128,13 +130,13 @@ func (t *ToolSet) storeSecret() actool.CoreTool {
 
 func (t *ToolSet) useSecret() actool.CoreTool {
 	return writeTool("use_secret",
-		"由服务端取凭据明文并代发一次 HTTP 请求（明文不返回给模型）。headers 的值与 body 中用 {{secret}} 表示凭据位置，服务端替换后发出；返回脱敏回执：请求摘要（凭据处为 secret_ref:#id）、状态码、响应长度与脱敏片段。验证结果用 record_fact/report_finding 写回，引用凭据写 secret_ref:#<id>，绝不写原值。",
+		"由服务端取凭据明文并代发一次 HTTP 请求（明文不返回给模型）。headers 的值与 body 中用 {{secret}} 表示密码/密钥位置、{{username}} 表示账号位置（凭据录了账号时可用），服务端替换后发出；返回脱敏回执：请求摘要（凭据处为 secret_ref:#id）、状态码、响应长度与脱敏片段。验证结果用 record_fact/report_finding 写回，引用凭据写 secret_ref:#<id>，绝不写原值。",
 		obj(map[string]any{
 			"secret_id": idp("list_secrets 返回的凭据 id"),
 			"method":    str("HTTP 方法，默认 GET"),
 			"url":       str("完整 URL（http/https）"),
-			"headers":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "请求头（值可含 {{secret}} 占位符），如 {\"Authorization\":\"Bearer {{secret}}\"}"},
-			"body":      str("请求体（可含 {{secret}} 占位符）"),
+			"headers":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "请求头（值可含 {{secret}} 与 {{username}} 占位符），如 {\"Authorization\":\"Bearer {{secret}}\"}"},
+			"body":      str("请求体（可含 {{secret}} 与 {{username}} 占位符），如 {\"username\":\"{{username}}\",\"password\":\"{{secret}}\"}"),
 			"note":      str("可选：本次使用的说明"),
 		}, "secret_id", "url"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {

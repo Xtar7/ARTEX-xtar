@@ -78,6 +78,9 @@ const SCOPE_KIND_LABELS: Record<TaskScopeRow["kind"], string> = {
 
 // 测试范围列表折叠后保留的行数。超过这个数才出现「展开其余 N 条」。
 const SCOPE_PREVIEW = 6;
+// 目标管理 / 漏洞族列表折叠后保留的行数（与任务描述、测试范围同一套渐隐 + 展开/收起交互）。
+const GOAL_PREVIEW = 4;
+const FAMILY_PREVIEW = 5;
 
 const SCOPE_SOURCE_LABELS: Record<TaskScopeRow["source"], string> = {
   auto: "自动",
@@ -144,6 +147,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editingGoalId, setEditingGoalId] = React.useState<string | null>(null);
   const [editText, setEditText] = React.useState("");
   const [editVuln, setEditVuln] = React.useState("");
+  // 目标列表 / 漏洞族列表默认只露前几条，超出部分用「展开其余 N 条」放出。
+  const [goalExpanded, setGoalExpanded] = React.useState(false);
+  const [familyExpanded, setFamilyExpanded] = React.useState(false);
   // 约束管理：约束列表 + 新增表单 + 行内编辑状态。
   const [constraints, setConstraints] = React.useState<TaskConstraint[]>([]);
   const [conText, setConText] = React.useState("");
@@ -190,6 +196,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       await api.addGoal(taskId, text, goalVuln.trim() || undefined);
       setGoalText("");
       setGoalVuln("");
+      // 新条目排在末尾，折叠状态下会落在可见区外，添加后直接展开让人看到结果。
+      setGoalExpanded(true);
       await loadGoals();
     } catch (e) {
       setGoalErr(e instanceof Error ? e.message : "添加失败");
@@ -441,6 +449,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const scopeCollapsible = scope.length > SCOPE_PREVIEW;
   const scopeCollapsed = scopeCollapsible && !scopeExpanded;
   const visibleScope = scopeCollapsed ? scope.slice(0, SCOPE_PREVIEW) : scope;
+  // 目标列表折叠：超过 4 条才截断。
+  const goalsCollapsible = goals.length > GOAL_PREVIEW;
+  const goalsCollapsed = goalsCollapsible && !goalExpanded;
+  const visibleGoals = goalsCollapsed ? goals.slice(0, GOAL_PREVIEW) : goals;
+  // 漏洞族折叠：按 active / finding 排序后，超过 5 族才截断。
+  const familyEntries = families
+    ? Object.entries(families.stats).sort((a, b) => b[1].open - a[1].open || b[1].findings - a[1].findings)
+    : [];
+  const familiesCollapsible = familyEntries.length > FAMILY_PREVIEW;
+  const familiesCollapsed = familiesCollapsible && !familyExpanded;
+  const visibleFamilies = familiesCollapsed ? familyEntries.slice(0, FAMILY_PREVIEW) : familyEntries;
   // token 合计（跨全部模型），用于卡片头部总览。
   const tokenTotals = modelTokens.reduce(
     (acc, m) => {
@@ -516,79 +535,91 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           {/* 目标列表 */}
           {goals.length > 0 ? (
             <div className="flex flex-col gap-1.5">
-              {goals.map((g) =>
-                editingGoalId === g.id ? (
-                  <div key={g.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
-                    <Input
-                      className="h-7 min-w-56 flex-1 text-sm"
-                      value={editText}
-                      onChange={(e) => setEditText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void saveEditGoal(g);
-                        if (e.key === "Escape") cancelEditGoal();
-                      }}
-                      disabled={goalBusy}
-                      autoFocus
-                    />
-                    <Input
-                      className="h-7 w-32 text-sm"
-                      placeholder="漏洞类(可选)"
-                      value={editVuln}
-                      onChange={(e) => setEditVuln(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void saveEditGoal(g);
-                        if (e.key === "Escape") cancelEditGoal();
-                      }}
-                      disabled={goalBusy}
-                    />
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={goalBusy || !editText.trim()}
-                      onClick={() => void saveEditGoal(g)}
-                    >
-                      <CheckIcon className="size-3.5 text-emerald-500" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={goalBusy}
-                      onClick={cancelEditGoal}
-                    >
-                      <XIcon className="size-3.5" />
-                    </Button>
-                  </div>
-                ) : (
-                  <div key={g.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                    <StatusBadge domain="goal" value={g.state} />
-                    <span className="min-w-0 flex-1 break-words">{g.text}</span>
-                    {g.vulnclass && (
-                      <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
-                        {g.vulnclass}
-                      </span>
-                    )}
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={goalBusy}
-                      onClick={() => startEditGoal(g)}
-                    >
-                      <PencilIcon className="size-3.5" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={goalBusy}
-                      onClick={() => void removeGoal(g)}
-                    >
-                      <Trash2Icon className="size-3.5 text-red-500" />
-                    </Button>
-                  </div>
-                ),
+              <div className="relative">
+                <div className="flex flex-col gap-1.5">
+                  {visibleGoals.map((g) =>
+                    editingGoalId === g.id ? (
+                      <div key={g.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
+                        <Input
+                          className="h-7 min-w-56 flex-1 text-sm"
+                          value={editText}
+                          onChange={(e) => setEditText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void saveEditGoal(g);
+                            if (e.key === "Escape") cancelEditGoal();
+                          }}
+                          disabled={goalBusy}
+                          autoFocus
+                        />
+                        <Input
+                          className="h-7 w-32 text-sm"
+                          placeholder="漏洞类(可选)"
+                          value={editVuln}
+                          onChange={(e) => setEditVuln(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void saveEditGoal(g);
+                            if (e.key === "Escape") cancelEditGoal();
+                          }}
+                          disabled={goalBusy}
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={goalBusy || !editText.trim()}
+                          onClick={() => void saveEditGoal(g)}
+                        >
+                          <CheckIcon className="size-3.5 text-emerald-500" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={goalBusy}
+                          onClick={cancelEditGoal}
+                        >
+                          <XIcon className="size-3.5" />
+                        </Button>
+                      </div>
+                    ) : (
+                      <div key={g.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
+                        <StatusBadge domain="goal" value={g.state} />
+                        <span className="min-w-0 flex-1 break-words">{g.text}</span>
+                        {g.vulnclass && (
+                          <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
+                            {g.vulnclass}
+                          </span>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={goalBusy}
+                          onClick={() => startEditGoal(g)}
+                        >
+                          <PencilIcon className="size-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={goalBusy}
+                          onClick={() => void removeGoal(g)}
+                        >
+                          <Trash2Icon className="size-3.5 text-red-500" />
+                        </Button>
+                      </div>
+                    ),
+                  )}
+                </div>
+                {goalsCollapsed && <ClampFade />}
+              </div>
+              {goalsCollapsible && (
+                <ExpandToggle
+                  collapsed={goalsCollapsed}
+                  collapsedLabel={`展开其余 ${goals.length - GOAL_PREVIEW} 条`}
+                  onToggle={() => setGoalExpanded((value) => !value)}
+                />
               )}
             </div>
           ) : (
@@ -929,6 +960,51 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
+      {/* 漏洞族统计（§2）：每族 active 意图数、同族 finding 数与冻结启发式提示。
+          放在测试范围之后：范围是覆盖度分母/授权边界，漏洞族是这些方向的探索分组与产出。 */}
+      {families && familyEntries.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <LayersIcon className="size-4 text-primary" /> 漏洞族
+              <span className="text-muted-foreground text-xs font-normal">
+                （共 {familyEntries.length} 族；同族 active 上限 {families.quota.max_open_per_family || "不限"}，finding
+                上限 {families.quota.max_findings_per_family || "不限"}；可在系统设置修改）
+              </span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2">
+            <div className="relative">
+              <div className="flex flex-col gap-2">
+                {visibleFamilies.map(([key, stat]) => (
+                  <div key={key} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
+                    <code className="max-w-[22rem] truncate font-mono text-xs" title={key}>
+                      {key}
+                    </code>
+                    <div className="ml-auto flex shrink-0 items-center gap-1.5 text-xs">
+                      <span className="text-muted-foreground">active {stat.open}</span>
+                      <span className="text-muted-foreground">finding {stat.findings}</span>
+                      {stat.frozen && (
+                        <span title="该族当前无进行中意图、已有结束意图且暂无 finding（只读提示，不代表意图执行出错）">
+                          <StatusBadge domain="family" value="frozen" />
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {familiesCollapsed && <ClampFade />}
+            </div>
+            {familiesCollapsible && (
+              <ExpandToggle
+                collapsed={familiesCollapsed}
+                collapsedLabel={`展开其余 ${familyEntries.length - FAMILY_PREVIEW} 族`}
+                onToggle={() => setFamilyExpanded((value) => !value)}
+              />
+            )}
+          </CardContent>
+        </Card>
+      )}
       {/* 心跳与运行状态：纯运行统计，执行计划已独立成配置卡片。 */}
       <Card>
         <CardHeader>
@@ -1074,41 +1150,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 仅显示前 20 条，点「全部重跑」处理剩余 {blocked.length - 20} 条。
               </p>
             )}
-          </CardContent>
-        </Card>
-      )}
-
-      {/* 漏洞族统计（§2）：每族 active 意图数、同族 finding 数与冻结启发式提示。 */}
-      {families && Object.keys(families.stats).length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <LayersIcon className="size-4 text-primary" /> 漏洞族
-              <span className="text-muted-foreground text-xs font-normal">
-                （同族 active 上限 {families.quota.max_open_per_family || "不限"}，finding 上限{" "}
-                {families.quota.max_findings_per_family || "不限"}；可在系统设置修改）
-              </span>
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-2">
-            {Object.entries(families.stats)
-              .sort((a, b) => b[1].open - a[1].open || b[1].findings - a[1].findings)
-              .map(([key, stat]) => (
-                <div key={key} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
-                  <code className="max-w-[22rem] truncate font-mono text-xs" title={key}>
-                    {key}
-                  </code>
-                  <div className="ml-auto flex shrink-0 items-center gap-1.5 text-xs">
-                    <span className="text-muted-foreground">active {stat.open}</span>
-                    <span className="text-muted-foreground">finding {stat.findings}</span>
-                    {stat.frozen && (
-                      <span title="该族当前无进行中意图、已有结束意图且暂无 finding（只读提示，不代表意图执行出错）">
-                        <StatusBadge domain="family" value="frozen" />
-                      </span>
-                    )}
-                  </div>
-                </div>
-              ))}
           </CardContent>
         </Card>
       )}

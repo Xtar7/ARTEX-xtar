@@ -91,7 +91,7 @@ func TestSecretsAPI(t *testing.T) {
 
 	const plain = "TopSecret-Value-9988"
 	code, out = do("POST", "/api/tasks/"+taskID+"/secrets", map[string]any{
-		"kind": "password", "label": "测试口令", "value": plain, "source_ref": "config 第 1 行",
+		"kind": "password", "label": "测试口令", "username": "alice@corp.example", "value": plain, "source_ref": "config 第 1 行",
 	})
 	if code != 200 {
 		t.Fatalf("create secret: %d %v", code, out)
@@ -101,7 +101,7 @@ func TestSecretsAPI(t *testing.T) {
 		t.Fatalf("create response leaked plaintext: %s", raw)
 	}
 	secretID, _ := out["id"].(string)
-	if secretID == "" || out["preview"] == "" {
+	if secretID == "" || out["preview"] == "" || out["username"] != "alice@corp.example" {
 		t.Fatalf("bad secret payload: %v", out)
 	}
 
@@ -155,6 +155,47 @@ func TestSecretsAPI(t *testing.T) {
 	code, _ = do("POST", "/api/secrets/"+secretID+"/reveal", nil)
 	if code != 404 {
 		t.Fatalf("deleted secret reveal should 404, got %d", code)
+	}
+	// 删除凭据后审计保留；显式清理接口删除审计记录
+	code, out = do("GET", "/api/tasks/"+taskID+"/secrets/reveals", nil)
+	if code != 200 {
+		t.Fatalf("reveals after delete: %d %v", code, out)
+	}
+	if rs, _ := out["reveals"].([]any); len(rs) != 1 {
+		t.Fatalf("audit should be retained after secret delete: %v", out)
+	}
+	code, out = do("DELETE", "/api/tasks/"+taskID+"/secrets/reveals", nil)
+	if code != 200 || out["deleted"] != float64(1) {
+		t.Fatalf("clear reveals: %d %v", code, out)
+	}
+	code, out = do("GET", "/api/tasks/"+taskID+"/secrets/reveals", nil)
+	if rs, _ := out["reveals"].([]any); code != 200 || len(rs) != 0 {
+		t.Fatalf("reveals should be empty after clear: %d %v", code, out)
+	}
+	// 任务删除：凭据与审计一并清理
+	code, out = do("POST", "/api/tasks/"+taskID+"/secrets", map[string]any{
+		"kind": "password", "label": "随任务删除", "username": "bob", "value": "Another-Secret-5566",
+	})
+	if code != 200 {
+		t.Fatalf("create second secret: %d %v", code, out)
+	}
+	secondID, _ := out["id"].(string)
+	if code, _ = do("POST", "/api/secrets/"+secondID+"/reveal?task_id="+taskID, nil); code != 200 {
+		t.Fatalf("reveal second secret: %d", code)
+	}
+	tid, _ := strconv.ParseInt(taskID, 10, 64)
+	if err := m.pg.DeleteTask(tid); err != nil {
+		t.Fatal(err)
+	}
+	var secCount, revCount int
+	if err := m.pg.QueryRow(`SELECT count(*) FROM secrets WHERE task_id=$1`, tid).Scan(&secCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.QueryRow(`SELECT count(*) FROM secret_reveals WHERE task_id=$1`, tid).Scan(&revCount); err != nil {
+		t.Fatal(err)
+	}
+	if secCount != 0 || revCount != 0 {
+		t.Fatalf("task deletion should remove secrets and reveals: secrets=%d reveals=%d", secCount, revCount)
 	}
 }
 
@@ -332,6 +373,52 @@ func TestSecretServiceUseStrict(t *testing.T) {
 	}
 	if got, err := m.pg.GetSecret(context.Background(), task.ID, sec.ID); err != nil || got.VerifyStatus != "used_failed" {
 		t.Fatalf("verify_status after redirect: %+v %v", got, err)
+	}
+
+	// 账号 + 密码（username 明文，value 加密）：{{username}} 与 {{secret}} 同时替换
+	var sawUser, sawUserBody bool
+	const userPass = "LoginPass-88"
+	userTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := new(bytes.Buffer)
+		_, _ = buf.ReadFrom(r.Body)
+		sawUser = r.Header.Get("X-User") == "alice"
+		sawUserBody = strings.Contains(buf.String(), `"username":"alice"`) && strings.Contains(buf.String(), userPass)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer userTarget.Close()
+	userSec, _, err := m.pg.CreateSecret(context.Background(), key, db.SecretInput{
+		TaskID: task.ID, Kind: "password", Label: "登录账密", Username: "alice", Value: userPass,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ures, err := sv.Use(context.Background(), task.ID, userSec.ID, agent.SecretUseRequest{
+		Method:  "POST",
+		URL:     userTarget.URL + "/login",
+		Headers: map[string]string{"X-User": "{{username}}"},
+		Body:    `{"username":"{{username}}","password":"{{secret}}"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawUser || !sawUserBody || ures.VerifyStatus != "used_ok" {
+		t.Fatalf("username placeholder not injected: user=%v body=%v receipt=%+v", sawUser, sawUserBody, ures)
+	}
+	rawUser, _ := json.Marshal(ures)
+	if strings.Contains(string(rawUser), userPass) {
+		t.Fatalf("username use receipt leaked password: %s", rawUser)
+	}
+	// 未填账号却用 {{username}} → 拒绝
+	noUserSec, _, err := m.pg.CreateSecret(context.Background(), key, db.SecretInput{
+		TaskID: task.ID, Kind: "password", Label: "无账号", Value: "NoUserPass-99",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sv.Use(context.Background(), task.ID, noUserSec.ID, agent.SecretUseRequest{
+		URL: target.URL, Body: `{"username":"{{username}}","password":"{{secret}}"}`,
+	}); err == nil || !strings.Contains(err.Error(), "username") {
+		t.Fatalf("username placeholder without username should fail, got %v", err)
 	}
 }
 

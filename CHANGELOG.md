@@ -12,6 +12,8 @@
 - **漏洞族软配额**：`add_intent` 支持 `family_key` 与 `override_reason`，同族 active 意图超限时拒绝并可带理由放行；配额与并发锁（advisory lock）保证并发下不超额；`graph_overview.family_stats` 与任务总览「漏洞族」卡片展示每族统计与冻结提示；系统设置新增配额配置。
 - **凭据库（secrets）**：AES-256-GCM 加密存储（密钥在系统设置页管理）、掩码列表、`reveal` 与 `use_secret` 使用审计；worker 新增 `list_secrets` / `store_secret` / `use_secret` 工具，`use_secret` 由服务端代发请求（`{{secret}}` 占位），只返回脱敏回执，并限制目标 host 必须是本任务已登记资产、禁止跟随重定向；`store_secret` 入参在 activity 中脱敏。任务详情新增「凭据」Tab。
 - **任务级「导出包含明文凭据」开关**：任务详情「凭据」Tab 新增开关（`tasks.export_plaintext`，默认关闭，仅对本任务生效）。开启后，本任务漏洞详情页复制摘要 / 证据 / 详细报告及下载报告时由服务端把 `secret_ref:#N` 展开为凭据明文（`POST /api/exploration/findings/{id}/export-text`），页面展示仍保持脱敏 / 占位，导出不写审计；漏洞详情页显示「复制/下载含明文」徽标。
+- **凭据支持账号（username）**：`secrets` 新增 `username` 列（明文展示，便于与密码/密钥对应；密码/密钥仍只存密文、列表只回掩码）。手动录入表单新增「账号」字段，凭据列表新增「账号」列，查看明文弹窗同时显示账号；worker `store_secret` / `list_secrets` 支持 `username`，`use_secret` 新增 `{{username}}` 占位符（与 `{{secret}}` 可同时使用，未填账号时使用该占位符会明确报错）；同值去重命中旧记录时自动补填账号。
+- **显式清理凭据审计**：凭据 Tab 审计区新增「清理历史」按钮（`DELETE /api/tasks/{id}/secrets/reveals`），二次确认后删除本任务全部查看/代发明细审计，凭据本身保留；删除任务时会显式清理该任务的凭据与审计记录（不依赖外键级联）。
 - **漏洞族 finding 上限（`max_findings_per_family`）真正生效**：新建 finding 时按「同任务同族」统计（族键优先继承关联意图的 `family_key`，取不到时退化为 `root_cause` 标签，存入 `findings.family_key`）；查重未命中且已达上限时拒绝新建（`force_new` 同样受约束），提示改用 `append_finding_instance` 追加实例或合并到已有漏洞。默认值调整为 0（不限制），可在系统设置按需开启；`family_stats` 的 finding 计数改按 `findings.family_key` 统计（旧数据回退原 `root_cause_sig` 近似）。
 
 #### 修复的问题
@@ -31,6 +33,7 @@
 - **凭据库密钥改为可在系统设置页管理**：新增「系统设置 → 凭据库密钥」卡片，支持一键随机生成/重置（`GET/PUT /api/settings/secret-key`）与自定义密钥（32 字节 base64 或 64 位 hex）；重置时自动用旧密钥解密、新密钥重新加密已有凭据并重算 HMAC 指纹（同一事务，失败整体回滚），旧密钥不可用且已有凭据时拒绝更换。密钥只保存在 `settings.secret_key`（不再读取环境变量，`.env`/compose 已移除该项），随数据库持久化；「复制密钥」兼容 HTTP 非安全上下文，隐藏（星号）与显示状态均可一键复制。
 - 提示词同步凭据与查重/配额约定：凭据只走 `store_secret`/`use_secret`、引用写 `secret_ref:<id>`，`report_finding` 传根因签名参数，`add_intent` 超限时带 `family_key`/`override_reason`；worker 提示词与 `report_finding` 工具说明补充「同族 finding 达上限被 `family_quota` 拒绝时改用 `append_finding_instance`」。
 - 凭据 Tab 的「漏洞详情复制/下载包含明文凭据」开关图标改为随状态切换：关闭时为置灰的闭眼图标，开启时为琥珀色睁眼图标。
+- 任务总览：「目标管理」「漏洞族」列表加入与任务描述一致的折叠交互（渐隐遮罩 + 展开其余 N 条/收起，目标默认 4 条、漏洞族默认 5 族）；「漏洞族」卡片上移到「测试范围」之后、「心跳与运行状态」之前。
 - **清理孤儿代码**：移除不可达的 `agent/goals.go:DecomposeGoals`、`db/nkey.go` 中未使用的键生成函数、`enrich.isBlank`、`db.FindingIDByNodeID`，以及前端 `api.ts` 中 15 个无调用方的客户端方法；`deleteTaskFiles`、`sidequestion.BuildRequest`、`guard.New` 仍被测试引用，保留。
 
 ### 执行计划（定时任务）

@@ -58,7 +58,8 @@ export function SecretsTab({ taskId }: { taskId: string }) {
   const [loading, setLoading] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
   const [showAudit, setShowAudit] = React.useState(false);
-  const [revealed, setRevealed] = React.useState<{ label: string; value: string } | null>(null);
+  const [clearAuditOpen, setClearAuditOpen] = React.useState(false);
+  const [revealed, setRevealed] = React.useState<{ label: string; username?: string; value: string } | null>(null);
   const [removeTarget, setRemoveTarget] = React.useState<TaskSecret | null>(null);
   // 任务级「漏洞详情复制/下载包含明文凭据」开关（持久化在 tasks.export_plaintext）。
   const [exportPlaintext, setExportPlaintext] = React.useState(false);
@@ -66,6 +67,7 @@ export function SecretsTab({ taskId }: { taskId: string }) {
 
   const [kind, setKind] = React.useState("password");
   const [label, setLabel] = React.useState("");
+  const [username, setUsername] = React.useState("");
   const [value, setValue] = React.useState("");
   const [sourceRef, setSourceRef] = React.useState("");
 
@@ -118,12 +120,14 @@ export function SecretsTab({ taskId }: { taskId: string }) {
       await api.createTaskSecret(taskId, {
         kind: kind.trim() || "other",
         label: label.trim(),
+        username: username.trim(),
         value,
         source_ref: sourceRef.trim(),
       });
       toast.success("已写入凭据库");
       setValue("");
       setLabel("");
+      setUsername("");
       setSourceRef("");
       await load();
     } catch (e) {
@@ -137,7 +141,7 @@ export function SecretsTab({ taskId }: { taskId: string }) {
     setBusy(true);
     try {
       const r = await api.revealSecret(sec.id, taskId);
-      setRevealed({ label: sec.label || `#${sec.id}`, value: r.value });
+      setRevealed({ label: sec.label || `#${sec.id}`, username: sec.username, value: r.value });
       await load();
     } catch (e) {
       toast.error("查看明文失败：" + (e as Error).message);
@@ -156,6 +160,21 @@ export function SecretsTab({ taskId }: { taskId: string }) {
       await load();
     } catch (e) {
       toast.error("删除失败：" + (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearAudit = async () => {
+    setBusy(true);
+    try {
+      const r = await api.clearTaskSecretReveals(taskId);
+      setClearAuditOpen(false);
+      setShowAudit(false);
+      toast.success(`已清理 ${r.deleted} 条审计记录`);
+      await load();
+    } catch (e) {
+      toast.error("清理失败：" + (e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -191,6 +210,7 @@ export function SecretsTab({ taskId }: { taskId: string }) {
               <TableHead className="w-12">#</TableHead>
               <TableHead>名称</TableHead>
               <TableHead>类型</TableHead>
+              <TableHead>账号</TableHead>
               <TableHead>掩码</TableHead>
               <TableHead>状态</TableHead>
               <TableHead>来源</TableHead>
@@ -205,6 +225,9 @@ export function SecretsTab({ taskId }: { taskId: string }) {
                 <TableCell>{s.label || "—"}</TableCell>
                 <TableCell>
                   <Badge variant="outline">{s.kind || "other"}</Badge>
+                </TableCell>
+                <TableCell className="max-w-[10rem] truncate font-mono text-xs" title={s.username}>
+                  {s.username || "—"}
                 </TableCell>
                 <TableCell className="font-mono text-xs">{s.preview || "****"}</TableCell>
                 <TableCell>{VERIFY_LABEL[s.verify_status] ?? s.verify_status}</TableCell>
@@ -312,7 +335,8 @@ export function SecretsTab({ taskId }: { taskId: string }) {
             <KeyRoundIcon className="size-4" /> 凭据库
           </h2>
           <p className="text-muted-foreground text-xs">
-            加密存储，列表永远只显示掩码；明文只在查看时经审计接口返回。需先在「系统设置 → 凭据库密钥」生成密钥后可用。
+            密码/密钥加密存储，列表只显示掩码；账号按明文展示便于对应。明文只在查看时经审计接口返回。需先在「系统设置 →
+            凭据库密钥」生成密钥后可用。
           </p>
         </div>
         <Button size="sm" variant="outline" onClick={() => void load()} disabled={busy || loading}>
@@ -356,10 +380,12 @@ export function SecretsTab({ taskId }: { taskId: string }) {
       <Card>
         <CardHeader>
           <CardTitle className="text-sm">手动录入</CardTitle>
-          <CardDescription>录入后仅显示掩码；明文写入即不可再读取，除非经审计查看。</CardDescription>
+          <CardDescription>
+            账号明文展示，密码/明文录入后仅显示掩码，写入即不可再读取（除非经审计查看）。
+          </CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="secret-kind">类型</Label>
               <Input
@@ -377,11 +403,22 @@ export function SecretsTab({ taskId }: { taskId: string }) {
                 className="h-8 text-sm"
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
-                placeholder="srmwebapi 口令"
+                placeholder="srmwebapi 管理员账号"
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="secret-value">明文</Label>
+              <Label htmlFor="secret-username">账号（可选，明文展示）</Label>
+              <Input
+                id="secret-username"
+                className="h-8 text-sm"
+                autoComplete="off"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="admin@example.com"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="secret-value">密码 / 明文</Label>
               <Input
                 id="secret-value"
                 type="password"
@@ -416,9 +453,19 @@ export function SecretsTab({ taskId }: { taskId: string }) {
       <Card className="overflow-hidden py-0">
         <div className="flex items-center justify-between gap-2 border-b px-4 py-3">
           <CardTitle className="text-sm">查看审计（{reveals.length}）</CardTitle>
-          <Button size="sm" variant="outline" onClick={() => setShowAudit((v) => !v)}>
-            {showAudit ? "收起" : "展开"}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || reveals.length === 0}
+              onClick={() => setClearAuditOpen(true)}
+            >
+              <Trash2Icon data-icon="inline-start" /> 清理历史
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => setShowAudit((v) => !v)}>
+              {showAudit ? "收起" : "展开"}
+            </Button>
+          </div>
         </div>
         {auditContent}
       </Card>
@@ -428,7 +475,8 @@ export function SecretsTab({ taskId }: { taskId: string }) {
           <AlertDialogHeader>
             <AlertDialogTitle>删除凭据「{removeTarget?.label || `#${removeTarget?.id ?? ""}`}」？</AlertDialogTitle>
             <AlertDialogDescription>
-              删除后密文与掩码一并移除，已有审计记录保留。依赖该凭据的 use_secret 调用将失败。
+              删除后密文与掩码一并移除，已有审计记录保留（如需清除请在审计区点「清理历史」）。依赖该凭据的 use_secret
+              调用将失败。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -441,12 +489,37 @@ export function SecretsTab({ taskId }: { taskId: string }) {
         </AlertDialogContent>
       </AlertDialog>
 
+      <AlertDialog open={clearAuditOpen} onOpenChange={(open) => !open && setClearAuditOpen(false)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>清理本任务的查看/代发审计记录？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将永久删除本任务全部 {reveals.length}{" "}
+              条审计记录（谁、何时查看明文或代发请求），无法恢复；凭据本身不受影响。删除凭据不会自动删除审计，如需清除历史请在此手动清理。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void clearAudit()} disabled={busy}>
+              {busy ? <Spinner data-icon="inline-start" /> : null}
+              确认清理
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <Dialog open={!!revealed} onOpenChange={(open) => !open && setRevealed(null)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>凭据明文 · {revealed?.label}</DialogTitle>
             <DialogDescription>本次查看已写入审计记录。请勿把明文粘贴进 fact / 证据 / 报告。</DialogDescription>
           </DialogHeader>
+          {revealed?.username ? (
+            <div className="text-sm">
+              <span className="text-muted-foreground">账号：</span>
+              <span className="font-mono">{revealed.username}</span>
+            </div>
+          ) : null}
           <pre className="max-h-60 overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-xs break-all whitespace-pre-wrap">
             {revealed?.value}
           </pre>

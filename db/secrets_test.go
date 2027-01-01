@@ -100,12 +100,15 @@ func TestSecretsCRUD(t *testing.T) {
 	defer d.DeleteTask(tk2.ID)
 
 	const value = "s3cr3t-Passw0rd!"
-	sec, created, err := d.CreateSecret(ctx, key, SecretInput{TaskID: tk.ID, Kind: "password", Label: "srmwebapi 口令", Value: value, SourceRef: "config 第 42 行"})
+	sec, created, err := d.CreateSecret(ctx, key, SecretInput{TaskID: tk.ID, Kind: "password", Label: "srmwebapi 口令", Username: "alice@corp.example", Value: value, SourceRef: "config 第 42 行"})
 	if err != nil || !created || sec.ID <= 0 {
 		t.Fatalf("create secret: %+v %v %v", sec, created, err)
 	}
 	if sec.Preview == value || strings.Contains(sec.Preview, value) || sec.ValueFP == "" {
 		t.Fatalf("preview/fp wrong: %+v", sec)
+	}
+	if sec.Username != "alice@corp.example" {
+		t.Fatalf("username not stored: %+v", sec)
 	}
 	// 同任务同值重复写入 → 去重（created=false，同一行）
 	dup, created, err := d.CreateSecret(ctx, key, SecretInput{TaskID: tk.ID, Kind: "password", Value: value})
@@ -125,6 +128,9 @@ func TestSecretsCRUD(t *testing.T) {
 	if strings.Contains(list[0].Label+list[0].Preview+list[0].SourceRef, value) {
 		t.Fatal("list leaked plaintext")
 	}
+	if list[0].Username != "alice@corp.example" {
+		t.Fatalf("list should expose username in plaintext: %+v", list[0])
+	}
 	// 跨任务访问 → not found
 	if _, err := d.RevealSecret(ctx, key, tk2.ID, sec.ID, "admin"); !errors.Is(err, ErrSecretNotFound) {
 		t.Fatalf("cross-task reveal should fail: %v", err)
@@ -139,9 +145,12 @@ func TestSecretsCRUD(t *testing.T) {
 		t.Fatalf("reveals: %+v %v", reveals, err)
 	}
 	// 工具层取值（不写审计）
-	val, _, err := d.GetSecretValue(ctx, key, tk.ID, sec.ID)
+	val, secView, err := d.GetSecretValue(ctx, key, tk.ID, sec.ID)
 	if err != nil || val != value {
 		t.Fatalf("get secret value: %q %v", val, err)
+	}
+	if secView == nil || secView.Username != "alice@corp.example" {
+		t.Fatalf("get secret value should carry username: %+v", secView)
 	}
 	if err := d.MarkSecretUsed(ctx, tk.ID, sec.ID, true); err != nil {
 		t.Fatal(err)
@@ -168,6 +177,34 @@ func TestSecretsCRUD(t *testing.T) {
 	}
 	if reveals[0].SecretID != sec.ID || !reveals[0].SecretDeleted || reveals[0].Label == "" {
 		t.Fatalf("retained reveal metadata wrong: %+v", reveals[0])
+	}
+	// 显式清理历史审计：只删审计，不影响凭据
+	if n, err := d.ClearSecretReveals(ctx, tk.ID); err != nil || n != 1 {
+		t.Fatalf("clear reveals: n=%d err=%v", n, err)
+	}
+	if reveals, err = d.ListSecretReveals(ctx, tk.ID); err != nil || len(reveals) != 0 {
+		t.Fatalf("reveals should be empty after clear: %+v %v", reveals, err)
+	}
+	// 任务删除：凭据与审计一并清理
+	sec2, _, err := d.CreateSecret(ctx, key, SecretInput{TaskID: tk.ID, Kind: "password", Label: "随任务删除", Username: "bob", Value: "another-secret-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RevealSecret(ctx, key, tk.ID, sec2.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteTask(tk.ID); err != nil {
+		t.Fatal(err)
+	}
+	var secCount, revCount int
+	if err := d.QueryRow(`SELECT count(*) FROM secrets WHERE task_id=$1`, tk.ID).Scan(&secCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT count(*) FROM secret_reveals WHERE task_id=$1`, tk.ID).Scan(&revCount); err != nil {
+		t.Fatal(err)
+	}
+	if secCount != 0 || revCount != 0 {
+		t.Fatalf("task deletion should remove secrets and reveals: secrets=%d reveals=%d", secCount, revCount)
 	}
 }
 

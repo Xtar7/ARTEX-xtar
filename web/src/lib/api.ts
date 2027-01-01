@@ -694,7 +694,15 @@ export const api = {
     get<{ secrets: TaskSecret[] }>(`/tasks/${encodeURIComponent(taskId)}/secrets`).then((r) => arr(r.secrets)),
   createTaskSecret: (
     taskId: string,
-    body: { kind?: string; label?: string; value: string; asset_id?: number; finding_id?: number; source_ref?: string },
+    body: {
+      kind?: string;
+      label?: string;
+      username?: string;
+      value: string;
+      asset_id?: number;
+      finding_id?: number;
+      source_ref?: string;
+    },
   ) => post<TaskSecret>(`/tasks/${encodeURIComponent(taskId)}/secrets`, body),
   revealSecret: (id: string, taskId?: string) =>
     post<{ value: string }>(
@@ -709,6 +717,8 @@ export const api = {
     get<{ reveals: SecretReveal[] }>(`/tasks/${encodeURIComponent(taskId)}/secrets/reveals`).then((r) =>
       arr(r.reveals),
     ),
+  clearTaskSecretReveals: (taskId: string) =>
+    del<{ deleted: number }>(`/tasks/${encodeURIComponent(taskId)}/secrets/reveals`),
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),
