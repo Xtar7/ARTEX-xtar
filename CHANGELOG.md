@@ -37,7 +37,7 @@
 - 提示词同步凭据与查重/配额约定：凭据只走 `store_secret`/`use_secret`、引用写 `secret_ref:<id>`，`report_finding` 传根因签名参数，`add_intent` 超限时带 `family_key`/`override_reason`；worker 提示词与 `report_finding` 工具说明补充「同族 finding 达上限被 `family_quota` 拒绝时改用 `append_finding_instance`」。
 - 凭据 Tab 的「漏洞详情复制/下载包含明文凭据」开关图标改为随状态切换：关闭时为置灰的闭眼图标，开启时为琥珀色睁眼图标。
 - 任务总览：列表折叠统一为与「测试范围」一致的规则——目标管理、操作约束、任务级资产拦截/允许、LLM Token 用量、漏洞族均超过 6 条才折叠（渐隐遮罩 + 展开其余 N 条/收起）；「漏洞族」卡片上移到「测试范围」之后、「心跳与运行状态」之前。
-- 任务「报告」Tab：每条漏洞按「漏洞 URL（主实例 endpoint / 归一化路径）→ 概述 → 发现/复现步骤【POC】」格式输出；页头新增「刷新」按钮，按当前数据重新请求并渲染报告（不调用 LLM）。
+- 任务「报告」Tab：数据源改为 `findings` 表（排除误报 / 忽略 / 已合并，页面编辑的名称/等级/状态与报告一致），每条漏洞按「漏洞 URL → 概述 → 发现/复现步骤【POC】」格式输出；「漏洞 URL」会列出该漏洞全部实例 URL（主实例 + 同族实例，去重，缺省回退归一化路径）；页头新增「刷新」按钮，按当前数据重新请求并渲染报告（不调用 LLM）。
 - **`use_secret` 请求结束关闭空闲连接**：每次代发请求使用独立 `http.Transport`，结束后 `CloseIdleConnections()`，避免长期运行累积空闲连接/goroutine。
 - **漏洞族配额锁改为进程内分片互斥锁**：`WithFamilyQuotaLock` 不再持有数据库事务连接再在回调里取连接池连接，改为按 `(exploration_id, family_key)` 分片的进程内互斥锁（带引用计数回收），消除并发 `add_intent` 时耗尽 `maxOpenConns` 的风险。
 - **清理孤儿代码**：移除不可达的 `agent/goals.go:DecomposeGoals`、`db/nkey.go` 中未使用的键生成函数、`enrich.isBlank`、`db.FindingIDByNodeID`，以及前端 `api.ts` 中 15 个无调用方的客户端方法；`deleteTaskFiles`、`sidequestion.BuildRequest`、`guard.New` 仍被测试引用，保留。

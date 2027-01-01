@@ -3918,33 +3918,41 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
+	// 数据源改为 findings 表（页面编辑的名称/等级/状态与报告一致），排除误报/忽略/已合并。
+	var findings []*db.DBFinding
+	urls := map[int64][]string{}
+	if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 && s.m.pg != nil {
+		if fs, ferr := s.m.pg.ListFindingsForExport(db.FindingFilter{TaskID: t.ID}, nil); ferr == nil {
+			for _, f := range fs {
+				if f.Status == db.FindingFalsePositive || f.Status == db.FindingIgnored || f.DupState == "merged" {
+					continue
+				}
+				findings = append(findings, f)
+			}
+		}
+		// 每个漏洞的全部实例 URL（主实例在前，同族实例依次追加；report 内去重）。
+		if rows, qerr := s.m.pg.Query(`SELECT i.finding_id, i.endpoint
+FROM finding_instances i
+JOIN findings f ON f.id=i.finding_id
+WHERE f.task_id=$1 AND COALESCE(i.endpoint,'') <> ''
+ORDER BY i.id`, tid); qerr == nil {
+			for rows.Next() {
+				var fid int64
+				var ep string
+				if rows.Scan(&fid, &ep) == nil {
+					if ep = strings.TrimSpace(ep); ep != "" {
+						urls[fid] = append(urls[fid], ep)
+					}
+				}
+			}
+			rows.Close()
+		}
+	}
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
 		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
 		if len(ns) > 0 {
 			counts[ty] = len(ns)
-		}
-	}
-	// 漏洞 URL：优先取主实例 endpoint，其次归一化路径；节点 payload 不含 URL 时用它兜底。
-	urls := map[int64]string{}
-	if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 && s.m.pg != nil {
-		rows, qerr := s.m.pg.Query(`SELECT f.node_id,
-  COALESCE(NULLIF(i.endpoint, ''), NULLIF(f.norm_path, ''), '')
-FROM findings f
-LEFT JOIN LATERAL (
-    SELECT endpoint FROM finding_instances WHERE finding_id=f.id ORDER BY id LIMIT 1
-) i ON TRUE
-WHERE f.task_id=$1 AND f.node_id IS NOT NULL`, tid)
-		if qerr == nil {
-			for rows.Next() {
-				var nid int64
-				var ep string
-				if rows.Scan(&nid, &ep) == nil && ep != "" {
-					urls[nid] = ep
-				}
-			}
-			rows.Close()
 		}
 	}
 	md := report.Markdown(report.Input{

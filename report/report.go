@@ -1,9 +1,8 @@
-// Package report renders a deliverable Markdown report from the exploration
-// graph: confirmed findings (with severity/evidence) (docs §15 P5).
+// Package report renders a deliverable Markdown report from the task's findings
+// table: findings (with severity/evidence) (docs §15 P5).
 package report
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -18,42 +17,46 @@ type Input struct {
 	Goal        string
 	GeneratedAt time.Time
 	AssetCounts map[string]int
-	Findings    []*db.Node
-	// FindingURLs 按 finding 节点 id 提供漏洞 URL（来自 findings/finding_instances，
-	// 节点 payload 里没有时用它兜底；键是 exploration_nodes.id）。
-	FindingURLs map[int64]string
+	Findings    []*db.DBFinding
+	// FindingURLs 按 finding id 提供该漏洞的全部 URL（主实例 + 同族实例，按实例顺序，
+	// report 内会去重）；缺省时回退 findings.endpoint / norm_path。
+	FindingURLs map[int64][]string
 }
 
 type findingView struct {
-	URL       string
+	ID        int64
+	URLs      []string
 	VulnClass string
 	Name      string
 	Severity  string
 	Summary   string
 	PoC       string
-}
-
-func parseFinding(n *db.Node) findingView {
-	var p struct {
-		VulnClass string `json:"vulnclass"`
-		Name      string `json:"name"`
-		Severity  string `json:"severity"`
-		Summary   string `json:"summary"`
-		Endpoint  string `json:"endpoint"`
-		URL       string `json:"url"`
-		Evidence  struct {
-			PoC string `json:"poc"`
-		} `json:"evidence"`
-	}
-	_ = json.Unmarshal(n.Payload, &p)
-	url := strings.TrimSpace(p.URL)
-	if url == "" {
-		url = strings.TrimSpace(p.Endpoint)
-	}
-	return findingView{URL: url, VulnClass: p.VulnClass, Name: p.Name, Severity: p.Severity, Summary: p.Summary, PoC: p.Evidence.PoC}
+	CreatedAt time.Time
 }
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
+
+func findingViewFromDB(f *db.DBFinding, extra []string) findingView {
+	urls := make([]string, 0, len(extra)+1)
+	seen := map[string]bool{}
+	add := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" || seen[u] {
+			return
+		}
+		seen[u] = true
+		urls = append(urls, u)
+	}
+	for _, u := range extra {
+		add(u)
+	}
+	add(f.Endpoint)
+	add(f.NormPath)
+	return findingView{
+		ID: f.ID, URLs: urls, VulnClass: f.VulnClass, Name: f.Name, Severity: f.Severity,
+		Summary: f.Summary, PoC: f.Evidence, CreatedAt: f.CreatedAt,
+	}
+}
 
 // Markdown renders the report.
 func Markdown(in Input) string {
@@ -64,7 +67,7 @@ func Markdown(in Input) string {
 
 	// summary
 	fmt.Fprintf(&b, "## 摘要\n\n")
-	fmt.Fprintf(&b, "- 确认发现：**%d** 个\n", len(in.Findings))
+	fmt.Fprintf(&b, "- 收录漏洞：**%d** 个（不含误报 / 忽略 / 已合并）\n", len(in.Findings))
 	fmt.Fprintf(&b, "- 资产：")
 	var types []string
 	for t := range in.AssetCounts {
@@ -85,23 +88,37 @@ func Markdown(in Input) string {
 		b.WriteString("_本次未确认漏洞。_\n\n")
 	} else {
 		fs := make([]findingView, 0, len(in.Findings))
-		for _, n := range in.Findings {
-			fv := parseFinding(n)
-			if fv.URL == "" && in.FindingURLs != nil {
-				fv.URL = strings.TrimSpace(in.FindingURLs[n.ID])
+		for _, f := range in.Findings {
+			if f == nil {
+				continue
 			}
-			fs = append(fs, fv)
+			var extra []string
+			if in.FindingURLs != nil {
+				extra = in.FindingURLs[f.ID]
+			}
+			fs = append(fs, findingViewFromDB(f, extra))
 		}
-		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
+		sort.SliceStable(fs, func(i, j int) bool {
+			ri, rj := sevRank[fs[i].Severity], sevRank[fs[j].Severity]
+			if ri != rj {
+				return ri < rj
+			}
+			return fs[i].CreatedAt.After(fs[j].CreatedAt)
+		})
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
-			urlText := strings.TrimSpace(f.URL)
-			if urlText != "" {
-				urlText = "`" + strings.ReplaceAll(urlText, "`", "%60") + "`"
-			} else {
-				urlText = "—"
+			switch len(f.URLs) {
+			case 0:
+				b.WriteString("- **漏洞 URL**：—\n\n")
+			case 1:
+				fmt.Fprintf(&b, "- **漏洞 URL**：`%s`\n\n", escapeInline(f.URLs[0]))
+			default:
+				b.WriteString("- **漏洞 URL**：\n")
+				for _, u := range f.URLs {
+					fmt.Fprintf(&b, "  - `%s`\n", escapeInline(u))
+				}
+				b.WriteString("\n")
 			}
-			fmt.Fprintf(&b, "- **漏洞 URL**：%s\n\n", urlText)
 			b.WriteString("**概述：**\n\n")
 			fmt.Fprintf(&b, "%s\n\n", nz(strings.TrimSpace(f.Summary), "—"))
 			b.WriteString("**发现/复现步骤【POC】：**\n\n")
@@ -114,6 +131,10 @@ func Markdown(in Input) string {
 	}
 
 	return b.String()
+}
+
+func escapeInline(s string) string {
+	return strings.ReplaceAll(s, "`", "%60")
 }
 
 func nz(s, d string) string {
