@@ -36,8 +36,8 @@ func TestMarkdownFindingFormat(t *testing.T) {
 	})
 	for _, want := range []string{
 		"- **漏洞 URL**：",
-		"  - `GET https://api.example.com/v5/attachment/1/download`",
-		"  - `GET https://api-passport-eu.example.com/v5/attachment/1/download`",
+		"  - `https://api.example.com/v5/attachment/1/download`",
+		"  - `https://api-passport-eu.example.com/v5/attachment/1/download`",
 		"**概述：**",
 		"任意用户可下载他人附件",
 		"**发现/复现步骤【POC】：**",
@@ -53,7 +53,10 @@ func TestMarkdownFindingFormat(t *testing.T) {
 			t.Fatalf("report markdown missing %q:/n%s", want, md)
 		}
 	}
-	if strings.Count(md, "GET https://api.example.com/v5/attachment/1/download`") != 1 {
+	if strings.Contains(md, "`GET ") || strings.Contains(md, "`POST ") {
+		t.Fatalf("report URL should not keep HTTP method prefix:/n%s", md)
+	}
+	if strings.Count(md, "`https://api.example.com/v5/attachment/1/download`") != 1 {
 		t.Fatalf("duplicate URL should be listed once:/n%s", md)
 	}
 	// 无 URL / 无 PoC 时给出占位，不出现空块

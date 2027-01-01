@@ -15,16 +15,22 @@ func TestFindingsExportIncludesURL(t *testing.T) {
 		CreatedAt: time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC),
 	}
 	summary := FindingsMarkdown([]*db.DBFinding{f}, time.Now())
-	if !strings.Contains(summary, "- **漏洞 URL**：GET https://api.example.com/v5/attachment/1/download") {
+	if !strings.Contains(summary, "- **漏洞 URL**：https://api.example.com/v5/attachment/1/download") {
 		t.Fatalf("summary markdown missing URL:/n%s", summary)
 	}
+	if strings.Contains(summary, "GET https://") {
+		t.Fatalf("summary markdown should strip HTTP method:/n%s", summary)
+	}
 	single := SingleFindingMarkdown(f, time.Now())
-	if !strings.Contains(single, "- **漏洞 URL**：GET https://api.example.com/v5/attachment/1/download") {
+	if !strings.Contains(single, "- **漏洞 URL**：https://api.example.com/v5/attachment/1/download") {
 		t.Fatalf("single markdown missing URL:/n%s", single)
 	}
 	csv := string(FindingsCSV([]*db.DBFinding{f}))
-	if !strings.Contains(csv, "漏洞URL") || !strings.Contains(csv, "GET https://api.example.com/v5/attachment/1/download") {
+	if !strings.Contains(csv, "漏洞URL") || !strings.Contains(csv, "https://api.example.com/v5/attachment/1/download") {
 		t.Fatalf("csv missing URL column:/n%s", csv)
+	}
+	if strings.Contains(csv, "GET https://") {
+		t.Fatalf("csv should strip HTTP method:/n%s", csv)
 	}
 	// 无 endpoint 时回退 norm_path
 	f2 := &db.DBFinding{ID: 8, Name: "n", VulnClass: "XSS", Severity: "low", Status: "pending", NormPath: "/v5/x", CreatedAt: time.Now()}

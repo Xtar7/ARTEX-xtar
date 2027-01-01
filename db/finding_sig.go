@@ -49,7 +49,7 @@ var (
 	routeTokenRe = regexp.MustCompile(`(?i)(?:https?://[^\s"'<>()\[\]{}]+|/[A-Za-z0-9_.\-%{}/]{2,})`)
 	uuidRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	versionSegRe = regexp.MustCompile(`^v[0-9]+$`)
-	httpMethods  = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true, "HEAD": true, "OPTIONS": true}
+	httpMethods  = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true, "HEAD": true, "OPTIONS": true, "TRACE": true, "CONNECT": true}
 	// 区域/网关前缀：api-passport-us / api-passport-eu 这类同族路由归一化后应同指纹。
 	regionPrefixes = map[string]bool{
 		"us": true, "eu": true, "sg": true, "mos": true, "bj": true, "ore": true, "fra": true,
@@ -178,9 +178,34 @@ func isDynamicSegment(s string) bool {
 	return false
 }
 
+// CleanFindingURL 去掉 endpoint 字段里约定的 HTTP 方法前缀（report_finding /
+// append_finding_instance 的 endpoint 允许 "GET https://..." / "POST /path" 写法），
+// 只保留 URL 或路径；同时去掉首尾反引号/引号。方法不参与查重指纹，URL 展示也不需要。
+func CleanFindingURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, "`'\"")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	// "GET /path" / "POST https://..."（方法后跟空白）。
+	if i := strings.IndexAny(s, " \t"); i > 0 {
+		if httpMethods[strings.ToUpper(strings.TrimRight(s[:i], ":"))] {
+			return strings.TrimSpace(s[i+1:])
+		}
+	}
+	// "GET:/path" / "POST:https://..."（方法后直接跟冒号，且冒号前不是 scheme）。
+	if i := strings.Index(s, ":"); i > 0 && !strings.Contains(s[:i], "/") {
+		if httpMethods[strings.ToUpper(s[:i])] {
+			return strings.TrimSpace(s[i+1:])
+		}
+	}
+	return s
+}
+
 // extractHostFromEndpoint 从完整 URL 里取 host；纯路径返回空串。
 func extractHostFromEndpoint(raw string) string {
-	raw = strings.TrimSpace(raw)
+	raw = CleanFindingURL(raw)
 	if !strings.Contains(raw, "://") {
 		return ""
 	}
@@ -201,7 +226,7 @@ func firstAssetID(ids []int64) int64 {
 }
 
 func instanceEndpoint(endpoint, normPath string) string {
-	if e := strings.TrimSpace(endpoint); e != "" {
+	if e := CleanFindingURL(endpoint); e != "" {
 		return e
 	}
 	return normPath
@@ -251,6 +276,7 @@ FROM finding_instances WHERE finding_id=$1 ORDER BY id`, findingID)
 		if err := rows.Scan(&it.ID, &it.FindingID, &it.TaskID, &asset, &it.Host, &it.Endpoint, &it.Param, &it.Note, &it.CreatedAt); err != nil {
 			return nil, err
 		}
+		it.Endpoint = CleanFindingURL(it.Endpoint)
 		if asset.Valid {
 			it.AssetID = asset.Int64
 		}
@@ -286,7 +312,7 @@ func (d *DB) AppendFindingInstance(ctx context.Context, taskID, findingID int64,
 	var it FindingInstance
 	var asset sql.NullInt64
 	it.FindingID, it.TaskID = findingID, fTask.Int64
-	it.Host, it.Endpoint, it.Param, it.Note = strings.TrimSpace(host), strings.TrimSpace(endpoint), strings.TrimSpace(param), strings.TrimSpace(note)
+	it.Host, it.Endpoint, it.Param, it.Note = strings.TrimSpace(host), CleanFindingURL(endpoint), strings.TrimSpace(param), strings.TrimSpace(note)
 	if assetID > 0 {
 		asset = sql.NullInt64{Int64: assetID, Valid: true}
 	}

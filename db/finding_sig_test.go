@@ -56,6 +56,30 @@ func TestNormalizeFindingSig(t *testing.T) {
 	}
 }
 
+func TestCleanFindingURL(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"GET https://api.example.com/v5/user/pwd/findByEmail", "https://api.example.com/v5/user/pwd/findByEmail"},
+		{"POST /v5/user/pwd/findByEmail", "/v5/user/pwd/findByEmail"},
+		{"  get   https://a.example.com/x  ", "https://a.example.com/x"},
+		{"PATCH:https://a.example.com/x", "https://a.example.com/x"},
+		{"DELETE /api/items/1", "/api/items/1"},
+		{"`https://a.example.com/x`", "https://a.example.com/x"},
+		{"https://a.example.com/x", "https://a.example.com/x"},
+		{"/v5/user/pwd/findByEmail", "/v5/user/pwd/findByEmail"},
+		{"GET", "GET"},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := CleanFindingURL(c.in); got != c.want {
+			t.Fatalf("CleanFindingURL(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	// 带方法前缀的完整 URL 也应能取到 host。
+	if h := extractHostFromEndpoint("GET https://api.example.com/v5/x"); h != "api.example.com" {
+		t.Fatalf("extractHostFromEndpoint: got %q", h)
+	}
+}
+
 func TestRecordFindingDedupe(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
@@ -161,6 +185,9 @@ func TestRecordFindingDedupe(t *testing.T) {
 	}
 	if inst.ID <= 0 {
 		t.Fatalf("append instance failed: %+v", inst)
+	}
+	if inst.Endpoint != "/v5/user/pwd/findByEmail" {
+		t.Fatalf("instance endpoint should strip HTTP method, got %q", inst.Endpoint)
 	}
 	otherTask, err := d.CreateTask("其他任务", "目标", nil, 0, 0)
 	if err != nil {

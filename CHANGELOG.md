@@ -30,6 +30,7 @@
 - **修复删除凭据连带删除审计记录**：`secret_reveals` 去掉 `secret_id` 级联外键，增 `task_id` / `label` 快照；列表改 LEFT JOIN，凭据删除后审计仍按任务保留并显示「已删除」徽标。
 - **修复漏洞族「无进展」提示被显示成「执行出错」**：总览页漏洞族卡片的 `frozen` 是只读启发式（同族无进行中意图、已有结束意图且 0 finding），此前复用了意图 `blocked` 徽标，文案显示为红色「执行出错」，让人误以为有意图失败。现改为中性的「无进展」徽标并附悬停说明。
 - **修复凭据库密钥损坏时状态接口 500、无法恢复**：`GET /api/settings/secret-key` 不再报错，返回 `corrupted` / `error`（含格式非法与无法解密存量凭据检测）；支持粘贴备份密钥恢复（校验能解开全部凭据后采纳）与「丢弃现有凭据并重置」（单事务删除凭据并写入新密钥），设置页展示「密钥损坏」提示与确认框。
+- **漏洞 URL 不再带 HTTP 方法前缀**：`report_finding` / `append_finding_instance` 的 `endpoint` 约定允许 `GET https://...`、`POST /path` 写法，此前原样落库并出现在报告、导出与详情页。现由 `db.CleanFindingURL` 统一去掉方法前缀（及首尾反引号/引号）：写入 `finding_instances.endpoint` 时清理，读取实例/漏洞、任务报告、发现导出与详情接口对历史数据同样清理；`extractHostFromEndpoint` 也先剥方法再取 host，查重指纹不受影响。
 
 #### 优化
 
@@ -41,6 +42,7 @@
 - **`use_secret` 请求结束关闭空闲连接**：每次代发请求使用独立 `http.Transport`，结束后 `CloseIdleConnections()`，避免长期运行累积空闲连接/goroutine。
 - **漏洞族配额锁改为进程内分片互斥锁**：`WithFamilyQuotaLock` 不再持有数据库事务连接再在回调里取连接池连接，改为按 `(exploration_id, family_key)` 分片的进程内互斥锁（带引用计数回收），消除并发 `add_intent` 时耗尽 `maxOpenConns` 的风险。
 - **清理孤儿代码**：移除不可达的 `agent/goals.go:DecomposeGoals`、`db/nkey.go` 中未使用的键生成函数、`enrich.isBlank`、`db.FindingIDByNodeID`，以及前端 `api.ts` 中 15 个无调用方的客户端方法；`deleteTaskFiles`、`sidequestion.BuildRequest`、`guard.New` 仍被测试引用，保留。
+- **凭据手动录入改为单行 + 按需添加字段**：默认只显示「名称 / 账号（明文展示）/ 密码·明文」三个字段，排在同一行；「类型」「来源」可通过「添加字段」下拉按需加入（也可移除），添加的字段排在对应位置，写入按钮与添加字段按钮固定在行尾。
 
 ### 执行计划（定时任务）
 

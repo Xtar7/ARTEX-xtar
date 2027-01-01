@@ -40,7 +40,7 @@ func findingViewFromDB(f *db.DBFinding, extra []string) findingView {
 	urls := make([]string, 0, len(extra)+1)
 	seen := map[string]bool{}
 	add := func(u string) {
-		u = strings.TrimSpace(u)
+		u = db.CleanFindingURL(u)
 		if u == "" || seen[u] {
 			return
 		}

@@ -3940,7 +3940,7 @@ ORDER BY i.id`, tid); qerr == nil {
 				var fid int64
 				var ep string
 				if rows.Scan(&fid, &ep) == nil {
-					if ep = strings.TrimSpace(ep); ep != "" {
+					if ep = db.CleanFindingURL(ep); ep != "" {
 						urls[fid] = append(urls[fid], ep)
 					}
 				}

@@ -2,7 +2,17 @@
 
 import * as React from "react";
 
-import { EyeIcon, EyeOffIcon, KeyRoundIcon, PencilIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
+import {
+  EyeIcon,
+  EyeOffIcon,
+  KeyRoundIcon,
+  ListPlusIcon,
+  PencilIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -27,6 +37,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -75,6 +91,9 @@ export function SecretsTab({ taskId }: { taskId: string }) {
   const [username, setUsername] = React.useState("");
   const [value, setValue] = React.useState("");
   const [sourceRef, setSourceRef] = React.useState("");
+  // 手动录入默认只展示常用字段（名称 / 账号 / 密码明文），类型、来源按需从「添加字段」加入。
+  const [showKind, setShowKind] = React.useState(false);
+  const [showSource, setShowSource] = React.useState(false);
 
   const load = React.useCallback(async () => {
     try {
@@ -431,23 +450,43 @@ export function SecretsTab({ taskId }: { taskId: string }) {
         <CardHeader>
           <CardTitle className="text-sm">手动录入</CardTitle>
           <CardDescription>
-            账号明文展示，密码/明文录入后仅显示掩码，写入即不可再读取（除非经审计查看）。
+            默认显示常用字段，类型 / 来源等可从「添加字段」按需加入；账号明文展示，密码/明文写入后仅显示掩码。
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="secret-kind">类型</Label>
-              <Input
-                id="secret-kind"
-                className="h-8 text-sm"
-                value={kind}
-                onChange={(e) => setKind(e.target.value)}
-                placeholder="password"
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="secret-label">名称</Label>
+          <div className="flex flex-wrap items-end gap-2">
+            {showKind && (
+              <div className="flex min-w-[8rem] flex-1 flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <Label htmlFor="secret-kind" className="text-xs">
+                    类型
+                  </Label>
+                  <button
+                    type="button"
+                    className="text-muted-foreground hover:text-foreground"
+                    aria-label="收起类型字段"
+                    title="移除字段"
+                    onClick={() => {
+                      setShowKind(false);
+                      setKind("password");
+                    }}
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                </div>
+                <Input
+                  id="secret-kind"
+                  className="h-8 text-sm"
+                  value={kind}
+                  onChange={(e) => setKind(e.target.value)}
+                  placeholder="password"
+                />
+              </div>
+            )}
+            <div className="flex min-w-[10rem] flex-1 flex-col gap-1.5">
+              <Label htmlFor="secret-label" className="text-xs">
+                名称
+              </Label>
               <Input
                 id="secret-label"
                 className="h-8 text-sm"
@@ -456,8 +495,10 @@ export function SecretsTab({ taskId }: { taskId: string }) {
                 placeholder="srmwebapi 管理员账号"
               />
             </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="secret-username">账号（可选，明文展示）</Label>
+            <div className="flex min-w-[10rem] flex-1 flex-col gap-1.5">
+              <Label htmlFor="secret-username" className="text-xs">
+                账号（明文展示）
+              </Label>
               <Input
                 id="secret-username"
                 className="h-8 text-sm"
@@ -467,8 +508,10 @@ export function SecretsTab({ taskId }: { taskId: string }) {
                 placeholder="admin@example.com"
               />
             </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="secret-value">密码 / 明文</Label>
+            <div className="flex min-w-[10rem] flex-1 flex-col gap-1.5">
+              <Label htmlFor="secret-value" className="text-xs">
+                密码 / 明文
+              </Label>
               <Input
                 id="secret-value"
                 type="password"
@@ -479,22 +522,61 @@ export function SecretsTab({ taskId }: { taskId: string }) {
                 placeholder="仅写入后不再显示"
               />
             </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="secret-source">来源</Label>
-              <Input
-                id="secret-source"
-                className="h-8 text-sm"
-                value={sourceRef}
-                onChange={(e) => setSourceRef(e.target.value)}
-                placeholder="finding #12 | config 第 42 行"
-              />
-            </div>
-            <div className="flex items-end">
-              <Button size="sm" className="h-8" disabled={busy || !value} onClick={() => void create()}>
-                {busy ? <Spinner data-icon="inline-start" /> : <PlusIcon data-icon="inline-start" />}
-                写入
-              </Button>
-            </div>
+            {showSource && (
+              <div className="flex min-w-[10rem] flex-1 flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <Label htmlFor="secret-source" className="text-xs">
+                    来源
+                  </Label>
+                  <button
+                    type="button"
+                    className="text-muted-foreground hover:text-foreground"
+                    aria-label="收起来源字段"
+                    title="移除字段"
+                    onClick={() => {
+                      setShowSource(false);
+                      setSourceRef("");
+                    }}
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                </div>
+                <Input
+                  id="secret-source"
+                  className="h-8 text-sm"
+                  value={sourceRef}
+                  onChange={(e) => setSourceRef(e.target.value)}
+                  placeholder="finding #12 | config 第 42 行"
+                />
+              </div>
+            )}
+            <Button size="sm" className="h-8 shrink-0" disabled={busy || !value} onClick={() => void create()}>
+              {busy ? <Spinner data-icon="inline-start" /> : <PlusIcon data-icon="inline-start" />}
+              写入
+            </Button>
+            {(!showKind || !showSource) && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button size="sm" variant="outline" className="h-8 shrink-0">
+                    <ListPlusIcon data-icon="inline-start" /> 添加字段
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {!showKind && (
+                    <DropdownMenuItem onSelect={() => setShowKind(true)}>
+                      类型
+                      <span className="text-muted-foreground text-xs">password / token / cookie</span>
+                    </DropdownMenuItem>
+                  )}
+                  {!showSource && (
+                    <DropdownMenuItem onSelect={() => setShowSource(true)}>
+                      来源
+                      <span className="text-muted-foreground text-xs">finding #12 | config 第 42 行</span>
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
           </div>
         </CardContent>
       </Card>

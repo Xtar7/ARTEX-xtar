@@ -540,6 +540,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 			f.DupOf = &v
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		f.Endpoint = CleanFindingURL(f.Endpoint)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -679,6 +680,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+	f.Endpoint = CleanFindingURL(f.Endpoint)
 	return f, nil
 }
 

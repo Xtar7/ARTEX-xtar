@@ -34,7 +34,7 @@ func findingTitle(f *db.DBFinding) string {
 
 // findingURL 取漏洞 URL:主实例 endpoint 优先,缺省回退归一化路径;都没有返回空串。
 func findingURL(f *db.DBFinding) string {
-	if u := strings.TrimSpace(f.Endpoint); u != "" {
+	if u := db.CleanFindingURL(f.Endpoint); u != "" {
 		return u
 	}
 	return strings.TrimSpace(f.NormPath)
