@@ -32,6 +32,14 @@ func findingTitle(f *db.DBFinding) string {
 	return nz(f.Name, nz(f.VulnClass, "未分类"))
 }
 
+// findingURL 取漏洞 URL:主实例 endpoint 优先,缺省回退归一化路径;都没有返回空串。
+func findingURL(f *db.DBFinding) string {
+	if u := strings.TrimSpace(f.Endpoint); u != "" {
+		return u
+	}
+	return strings.TrimSpace(f.NormPath)
+}
+
 // FindingsMarkdown 把一批 findings 整合成一份汇总报告(摘要 + 按严重等级分组,
 // 每条含类别/状态/所属任务/证据/详细报告)。
 func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
@@ -65,6 +73,9 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 	b.WriteString("## 漏洞明细\n\n")
 	for i, f := range items {
 		fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
+		if u := findingURL(f); u != "" {
+			fmt.Fprintf(&b, "- **漏洞 URL**：%s\n", u)
+		}
 		if f.VulnClass != "" {
 			fmt.Fprintf(&b, "- **类别**：%s\n", f.VulnClass)
 		}
@@ -94,6 +105,9 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# [%s] %s\n\n", strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
+	if u := findingURL(f); u != "" {
+		fmt.Fprintf(&b, "- **漏洞 URL**：%s\n", u)
+	}
 	if f.VulnClass != "" {
 		fmt.Fprintf(&b, "- **类别**：%s\n", f.VulnClass)
 	}
@@ -149,7 +163,7 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	var buf bytes.Buffer
 	buf.WriteString("\xEF\xBB\xBF") // UTF-8 BOM
 	w := csv.NewWriter(&buf)
-	_ = w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "概述", "流量证据数量", "流量证据ID"})
+	_ = w.Write([]string{"ID", "名称", "类别", "严重等级", "状态", "所属任务", "发现时间", "漏洞URL", "概述", "流量证据数量", "流量证据ID"})
 	for _, f := range items {
 		_ = w.Write([]string{
 			fmt.Sprintf("%d", f.ID),
@@ -159,6 +173,7 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 			nz(f.Status, "pending"),
 			f.TaskDescription,
 			f.CreatedAt.Format("2006-01-02 15:04:05"),
+			findingURL(f),
 			strings.TrimSpace(f.Summary),
 			fmt.Sprint(len(f.TrafficBindings)), findingTrafficIDs(f),
 		})

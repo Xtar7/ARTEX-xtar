@@ -130,6 +130,8 @@ function FindingDetailInner() {
   }
 
   const title = finding.name || finding.vulnclass || "未分类";
+  // 漏洞 URL：优先主实例 endpoint，其次后端返回的 endpoint，最后回退归一化路径。
+  const findingURL = (finding.instances?.[0]?.endpoint || finding.endpoint || finding.norm_path || "").trim();
 
   // 任务开启明文导出时，复制/下载由服务端把 secret_ref:#id 展开为明文；页面显示仍用脱敏字段。
   const resolveFieldText = async (field: "summary" | "evidence" | "report", fallback: string) => {
@@ -336,6 +338,25 @@ function FindingDetailInner() {
                 <FieldRow label="漏洞类型">
                   {finding.vulnclass ? (
                     <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{finding.vulnclass}</code>
+                  ) : (
+                    <span className="text-muted-foreground">—</span>
+                  )}
+                </FieldRow>
+
+                {/* 漏洞 URL：主实例 endpoint，缺省回退归一化路径 */}
+                <FieldRow label="漏洞 URL">
+                  {findingURL ? (
+                    <div className="flex max-w-[18rem] items-center gap-1">
+                      <code className="truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs" title={findingURL}>
+                        {findingURL}
+                      </code>
+                      <CopyButton
+                        text={findingURL}
+                        successMessage="已复制漏洞 URL"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5"
+                      />
+                    </div>
                   ) : (
                     <span className="text-muted-foreground">—</span>
                   )}

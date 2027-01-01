@@ -38,6 +38,7 @@ type DBFinding struct {
 	// 查重/实例（docs/spec-dedupe-family-secrets.md §1.1）
 	RootCauseSig   string
 	NormPath       string
+	Endpoint       string // 主实例 endpoint（仅导出/详情查询填充；空时回退 NormPath）
 	DupOf          *int64
 	DupState       string
 	InstancesCount int
@@ -488,7 +489,8 @@ RETURNING id, created_at`, s.expID, audit.NodeID, utf8Clean(audit.Worker), utf8C
 // 再按时间倒序,与「导出汇总报告」的分组顺序一致。
 func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, error) {
 	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC`
-	cols := findingSelectCols + `, COALESCE(f.report, '')`
+	cols := findingSelectCols + `, COALESCE(f.report, ''),
+  COALESCE((SELECT i.endpoint FROM finding_instances i WHERE i.finding_id=f.id ORDER BY i.id LIMIT 1), '')`
 
 	var q string
 	var args []any
@@ -530,7 +532,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
-			&f.RootCauseSig, &f.NormPath, &dupOf, &f.DupState, &f.InstancesCount, &f.Report); err != nil {
+			&f.RootCauseSig, &f.NormPath, &dupOf, &f.DupState, &f.InstancesCount, &f.Report, &f.Endpoint); err != nil {
 			return nil, err
 		}
 		if dupOf.Valid {
@@ -657,14 +659,15 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	f := &DBFinding{}
 	var aidsJSON string
 	var dupOf sql.NullInt64
-	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
+	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, ''),
+  COALESCE((SELECT i.endpoint FROM finding_instances i WHERE i.finding_id=f.id ORDER BY i.id LIMIT 1), '')
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
-		&f.RootCauseSig, &f.NormPath, &dupOf, &f.DupState, &f.InstancesCount, &f.Report)
+		&f.RootCauseSig, &f.NormPath, &dupOf, &f.DupState, &f.InstancesCount, &f.Report, &f.Endpoint)
 	if dupOf.Valid {
 		v := dupOf.Int64
 		f.DupOf = &v

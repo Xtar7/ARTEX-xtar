@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,9 @@ const secretPlaceholder = "{{secret}}"
 
 // secretUsernamePlaceholder 是账号占位符（账号按明文展示，与密码/密钥成对使用）。
 const secretUsernamePlaceholder = "{{username}}"
+
+// secretBasicAuthPlaceholder 是 HTTP Basic 凭据占位符：base64(账号:密码)，凭据需填写账号。
+const secretBasicAuthPlaceholder = "{{basic_auth}}"
 
 func (s *Server) registerSecrets(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tasks/{id}/secrets", s.listTaskSecrets)
@@ -333,6 +337,7 @@ func (s *Server) patchSecret(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Label        *string `json:"label"`
 		Kind         *string `json:"kind"`
+		Username     *string `json:"username"`
 		VerifyStatus *string `json:"verify_status"`
 		TaskID       string  `json:"task_id"`
 	}
@@ -340,8 +345,8 @@ func (s *Server) patchSecret(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if body.Label == nil && body.Kind == nil && body.VerifyStatus == nil {
-		writeErr(w, 400, "nothing to update: provide label/kind/verify_status")
+	if body.Label == nil && body.Kind == nil && body.Username == nil && body.VerifyStatus == nil {
+		writeErr(w, 400, "nothing to update: provide label/kind/username/verify_status")
 		return
 	}
 	hint := r.URL.Query().Get("task_id")
@@ -353,7 +358,7 @@ func (s *Server) patchSecret(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "secret not found")
 		return
 	}
-	sec, err := s.m.pg.UpdateSecret(r.Context(), taskID, id, body.Label, body.Kind, body.VerifyStatus)
+	sec, err := s.m.pg.UpdateSecret(r.Context(), taskID, id, body.Label, body.Kind, body.Username, body.VerifyStatus)
 	if err != nil {
 		if errors.Is(err, db.ErrSecretNotFound) {
 			writeErr(w, 404, "secret not found")
@@ -491,8 +496,16 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 		return nil, fmt.Errorf("目标 host %q 不在本任务测试资产范围内，拒绝用凭据请求；请先登记资产，或改用其它方式验证", u.Hostname())
 	}
 	username := strings.TrimSpace(sec.Username)
-	substituted, usedUsername := false, false
+	basicAuth := ""
+	if username != "" {
+		basicAuth = base64.StdEncoding.EncodeToString([]byte(username + ":" + value))
+	}
+	substituted, usedUsername, usedBasicAuth := false, false, false
 	subst := func(v string) string {
+		if strings.Contains(v, secretBasicAuthPlaceholder) {
+			usedBasicAuth = true
+			v = strings.ReplaceAll(v, secretBasicAuthPlaceholder, basicAuth)
+		}
 		if strings.Contains(v, secretUsernamePlaceholder) {
 			usedUsername = true
 			v = strings.ReplaceAll(v, secretUsernamePlaceholder, username)
@@ -508,11 +521,11 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 		headers[k] = subst(v)
 	}
 	body := subst(req.Body)
-	if usedUsername && username == "" {
-		return nil, errors.New("该凭据未填写账号（username），无法替换 {{username}}；请先在凭据里补充账号，或改用 {{secret}}")
+	if (usedUsername || usedBasicAuth) && username == "" {
+		return nil, errors.New("该凭据未填写账号（username），无法替换 {{username}} / {{basic_auth}}；请先在凭据里补充账号，或改用 {{secret}}")
 	}
-	if !substituted {
-		return nil, errors.New("headers 或 body 中需包含 {{secret}} 占位符（服务端会替换为明文后发出；账号可用 {{username}}）")
+	if !substituted && !usedBasicAuth {
+		return nil, errors.New("headers 或 body 中需包含 {{secret}} / {{basic_auth}} 占位符（服务端会替换为明文后发出；账号可用 {{username}}）")
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -526,6 +539,8 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 	}
 
 	tr := &http.Transport{}
+	// 每次调用新建 Transport，请求结束后关闭空闲连接，避免长期运行累积空闲连接/goroutine。
+	defer tr.CloseIdleConnections()
 	if sv.traffic != nil && sv.traffic.ProxyAddr() != "" {
 		if pu, perr := url.Parse(sv.traffic.ProxyAddr()); perr == nil {
 			tr.Proxy = http.ProxyURL(pu)
@@ -539,10 +554,21 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 	}}
 
 	// 回执里的请求摘要：凭据处替换为 secret_ref:#id（绝不回传明文）。
-	maskedURL := redactToRef(rawURL, value, sec.ID)
+	// Basic Auth 的 base64(账号:密码) 同样视为凭据，一并脱敏。
+	redact := func(s string) string {
+		if basicAuth != "" {
+			s = strings.ReplaceAll(s, basicAuth, fmt.Sprintf("secret_ref:#%d", sec.ID))
+		}
+		return redactToRef(s, value, sec.ID)
+	}
+	redactValues := []string{value}
+	if basicAuth != "" {
+		redactValues = append(redactValues, basicAuth)
+	}
+	maskedURL := redact(rawURL)
 	maskedHeaders := make(map[string]string, len(req.Headers))
 	for k, v := range req.Headers {
-		maskedHeaders[k] = truncateRunes(redactToRef(v, value, sec.ID), 300)
+		maskedHeaders[k] = truncateRunes(redact(v), 300)
 	}
 	res := &agent.SecretUseResult{
 		SecretRef:          fmt.Sprintf("secret_ref:#%d", sec.ID),
@@ -550,14 +576,14 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 		URL:                maskedURL,
 		RequestHeaders:     maskedHeaders,
 		RequestBodyLen:     len(body),
-		RequestBodyPreview: truncateRunes(redactToRef(req.Body, value, sec.ID), 500),
+		RequestBodyPreview: truncateRunes(redact(req.Body), 500),
 	}
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		_ = sv.pg.MarkSecretUsed(ctx, taskID, secretID, false)
 		res.VerifyStatus = "used_failed"
-		res.Error = db.RedactSecrets(err.Error(), []string{value})
+		res.Error = db.RedactSecrets(err.Error(), redactValues)
 		_ = sv.pg.RecordSecretUse(ctx, taskID, secretID, "worker",
 			fmt.Sprintf("%s %s → 请求失败：%s", method, maskedURL, res.Error))
 		return res, nil
@@ -568,7 +594,7 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 	res.ResponseContentType = resp.Header.Get("Content-Type")
 	res.ResponseLen = len(data)
 	snippet := strings.ToValidUTF8(string(data), "")
-	snippet = db.RedactSecrets(snippet, []string{value})
+	snippet = db.RedactSecrets(snippet, redactValues)
 	res.ResponseSnippet = truncateRunes(snippet, 2000)
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
 	redirected := resp.StatusCode >= 300 && resp.StatusCode < 400
@@ -588,7 +614,7 @@ func (sv *secretService) Use(ctx context.Context, taskID, secretID int64, req ag
 			// 3xx 不算验证成功：为避免凭据随自定义头被带到范围外的 host，重定向不会被跟随。
 			msg := fmt.Sprintf("收到 %d 重定向，为避免凭据被带到范围外 host 未跟随", resp.StatusCode)
 			if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
-				msg += "（Location: " + db.RedactSecrets(loc, []string{value}) + "）；如目标确需跳转，请直接请求最终地址"
+				msg += "（Location: " + db.RedactSecrets(loc, redactValues) + "）；如目标确需跳转，请直接请求最终地址"
 			}
 			res.Error = msg
 		}

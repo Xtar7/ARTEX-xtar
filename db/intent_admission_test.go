@@ -3,7 +3,10 @@ package db
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParseFamilyKeyFromSummary(t *testing.T) {
@@ -199,5 +202,39 @@ func TestFindingFamilyQuota(t *testing.T) {
 	}
 	if st := stats["famY"]; st.Findings != 2 {
 		t.Fatalf("family stats findings should count by findings.family_key: %+v", stats)
+	}
+}
+
+// TestFamilyQuotaLockSerializes 验证进程内配额锁对同一 (expID, familyKey) 互斥、
+// 不同族互不影响，并在释放后回收锁条目（不需要数据库）。
+func TestFamilyQuotaLockSerializes(t *testing.T) {
+	var active, maxActive int32
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			unlock := lockFamilyQuota(424242, "fam-concurrent")
+			n := atomic.AddInt32(&active, 1)
+			for {
+				old := atomic.LoadInt32(&maxActive)
+				if n <= old || atomic.CompareAndSwapInt32(&maxActive, old, n) {
+					break
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+			atomic.AddInt32(&active, -1)
+			unlock()
+		}()
+	}
+	wg.Wait()
+	if maxActive != 1 {
+		t.Fatalf("same family critical section not serialized: maxActive=%d", maxActive)
+	}
+	familyLockMu.Lock()
+	left := len(familyLocks)
+	familyLockMu.Unlock()
+	if left != 0 {
+		t.Fatalf("lock entries not cleaned up: %d", left)
 	}
 }

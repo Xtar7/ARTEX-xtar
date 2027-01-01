@@ -130,13 +130,13 @@ func (t *ToolSet) storeSecret() actool.CoreTool {
 
 func (t *ToolSet) useSecret() actool.CoreTool {
 	return writeTool("use_secret",
-		"由服务端取凭据明文并代发一次 HTTP 请求（明文不返回给模型）。headers 的值与 body 中用 {{secret}} 表示密码/密钥位置、{{username}} 表示账号位置（凭据录了账号时可用），服务端替换后发出；返回脱敏回执：请求摘要（凭据处为 secret_ref:#id）、状态码、响应长度与脱敏片段。验证结果用 record_fact/report_finding 写回，引用凭据写 secret_ref:#<id>，绝不写原值。",
+		"由服务端取凭据明文并代发一次 HTTP 请求（明文不返回给模型）。headers 的值与 body 中用 {{secret}} 表示密码/密钥位置、{{username}} 表示账号位置、{{basic_auth}} 表示 HTTP Basic 凭据（base64(账号:密码)，需凭据录了账号），服务端替换后发出；返回脱敏回执：请求摘要（凭据处为 secret_ref:#id）、状态码、响应长度与脱敏片段。验证结果用 record_fact/report_finding 写回，引用凭据写 secret_ref:#<id>，绝不写原值。",
 		obj(map[string]any{
 			"secret_id": idp("list_secrets 返回的凭据 id"),
 			"method":    str("HTTP 方法，默认 GET"),
 			"url":       str("完整 URL（http/https）"),
-			"headers":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "请求头（值可含 {{secret}} 与 {{username}} 占位符），如 {\"Authorization\":\"Bearer {{secret}}\"}"},
-			"body":      str("请求体（可含 {{secret}} 与 {{username}} 占位符），如 {\"username\":\"{{username}}\",\"password\":\"{{secret}}\"}"),
+			"headers":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "请求头（值可含 {{secret}} / {{username}} / {{basic_auth}} 占位符），如 {\"Authorization\":\"Bearer {{secret}}\"} 或 {\"Authorization\":\"Basic {{basic_auth}}\"}"},
+			"body":      str("请求体（可含 {{secret}} / {{username}} / {{basic_auth}} 占位符），如 {\"username\":\"{{username}}\",\"password\":\"{{secret}}\"}"),
 			"note":      str("可选：本次使用的说明"),
 		}, "secret_id", "url"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {

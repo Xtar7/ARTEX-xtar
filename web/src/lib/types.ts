@@ -530,6 +530,7 @@ export interface Finding {
   // 查重指纹 / 人工合并状态 / 同族实例
   root_cause_sig?: string;
   norm_path?: string;
+  endpoint?: string; // 主实例 endpoint（详情/导出接口返回；空时回退 norm_path）
   dup_of?: string;
   dup_state?: "" | "candidate" | "merged";
   instances_count?: number;

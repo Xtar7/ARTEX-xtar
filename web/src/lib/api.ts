@@ -709,6 +709,8 @@ export const api = {
       `/secrets/${encodeURIComponent(id)}/reveal${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`,
       {},
     ),
+  updateSecret: (id: string, body: { label?: string; kind?: string; username?: string; task_id?: string }) =>
+    patch<TaskSecret>(`/secrets/${encodeURIComponent(id)}`, body),
   deleteSecret: (id: string, taskId?: string) =>
     del<{ deleted: boolean; id: number }>(
       `/secrets/${encodeURIComponent(id)}${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`,

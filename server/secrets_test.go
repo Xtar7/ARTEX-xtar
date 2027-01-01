@@ -142,6 +142,11 @@ func TestSecretsAPI(t *testing.T) {
 	if code != 200 || out["label"] != "改名" || out["verify_status"] != "used_ok" {
 		t.Fatalf("patch secret: %d %v", code, out)
 	}
+	// PATCH 改账号
+	code, out = do("PATCH", "/api/secrets/"+secretID, map[string]any{"username": "alice-new@corp.example"})
+	if code != 200 || out["username"] != "alice-new@corp.example" {
+		t.Fatalf("patch username: %d %v", code, out)
+	}
 	// 非法 verify_status → 400
 	code, _ = do("PATCH", "/api/secrets/"+secretID, map[string]any{"verify_status": "bogus"})
 	if code != 400 {
@@ -419,6 +424,46 @@ func TestSecretServiceUseStrict(t *testing.T) {
 		URL: target.URL, Body: `{"username":"{{username}}","password":"{{secret}}"}`,
 	}); err == nil || !strings.Contains(err.Error(), "username") {
 		t.Fatalf("username placeholder without username should fail, got %v", err)
+	}
+
+	// HTTP Basic：{{basic_auth}} = base64(账号:密码)，回执不泄露密码与 base64 串
+	const basicPass = "BasicPass-66"
+	var sawBasic bool
+	basicTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		want := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:"+basicPass))
+		sawBasic = r.Header.Get("Authorization") == want
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer basicTarget.Close()
+	basicSec, _, err := m.pg.CreateSecret(context.Background(), key, db.SecretInput{
+		TaskID: task.ID, Kind: "password", Label: "Basic 账密", Username: "alice", Value: basicPass,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bres, err := sv.Use(context.Background(), task.ID, basicSec.ID, agent.SecretUseRequest{
+		URL:     basicTarget.URL + "/basic",
+		Headers: map[string]string{"Authorization": "Basic {{basic_auth}}"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawBasic || bres.VerifyStatus != "used_ok" {
+		t.Fatalf("basic_auth placeholder not injected: saw=%v receipt=%+v", sawBasic, bres)
+	}
+	rawBasic, _ := json.Marshal(bres)
+	encoded := base64.StdEncoding.EncodeToString([]byte("alice:" + basicPass))
+	if strings.Contains(string(rawBasic), basicPass) || strings.Contains(string(rawBasic), encoded) {
+		t.Fatalf("basic_auth receipt leaked credential: %s", rawBasic)
+	}
+	if !strings.Contains(bres.RequestHeaders["Authorization"], "secret_ref:#") {
+		t.Fatalf("basic auth header not masked: %+v", bres.RequestHeaders)
+	}
+	// 未填账号用 {{basic_auth}} → 拒绝
+	if _, err := sv.Use(context.Background(), task.ID, noUserSec.ID, agent.SecretUseRequest{
+		URL: target.URL, Headers: map[string]string{"Authorization": "Basic {{basic_auth}}"},
+	}); err == nil || !strings.Contains(err.Error(), "basic_auth") {
+		t.Fatalf("basic_auth placeholder without username should fail, got %v", err)
 	}
 }
 

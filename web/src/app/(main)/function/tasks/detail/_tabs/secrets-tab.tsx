@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { EyeIcon, EyeOffIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
+import { EyeIcon, EyeOffIcon, KeyRoundIcon, PencilIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -59,6 +59,11 @@ export function SecretsTab({ taskId }: { taskId: string }) {
   const [busy, setBusy] = React.useState(false);
   const [showAudit, setShowAudit] = React.useState(false);
   const [clearAuditOpen, setClearAuditOpen] = React.useState(false);
+  const [confirmExportOpen, setConfirmExportOpen] = React.useState(false);
+  const [editTarget, setEditTarget] = React.useState<TaskSecret | null>(null);
+  const [editLabel, setEditLabel] = React.useState("");
+  const [editKind, setEditKind] = React.useState("");
+  const [editUsername, setEditUsername] = React.useState("");
   const [revealed, setRevealed] = React.useState<{ label: string; username?: string; value: string } | null>(null);
   const [removeTarget, setRemoveTarget] = React.useState<TaskSecret | null>(null);
   // 任务级「漏洞详情复制/下载包含明文凭据」开关（持久化在 tasks.export_plaintext）。
@@ -95,7 +100,7 @@ export function SecretsTab({ taskId }: { taskId: string }) {
       .catch(() => undefined);
   }, [taskId]);
 
-  const toggleExportPlaintext = async (next: boolean) => {
+  const applyExportPlaintext = async (next: boolean) => {
     setSavingExportPlaintext(true);
     try {
       await api.setTaskExportPlaintext(taskId, next);
@@ -107,6 +112,38 @@ export function SecretsTab({ taskId }: { taskId: string }) {
       toast.error("设置失败：" + (e as Error).message);
     } finally {
       setSavingExportPlaintext(false);
+    }
+  };
+
+  const confirmEnableExport = async () => {
+    setConfirmExportOpen(false);
+    await applyExportPlaintext(true);
+  };
+
+  const openEdit = (sec: TaskSecret) => {
+    setEditTarget(sec);
+    setEditLabel(sec.label || "");
+    setEditKind(sec.kind || "");
+    setEditUsername(sec.username ?? "");
+  };
+
+  const saveEdit = async () => {
+    if (!editTarget) return;
+    setBusy(true);
+    try {
+      await api.updateSecret(editTarget.id, {
+        label: editLabel.trim(),
+        kind: editKind.trim(),
+        username: editUsername.trim(),
+        task_id: taskId,
+      });
+      toast.success("已保存");
+      setEditTarget(null);
+      await load();
+    } catch (e) {
+      toast.error("保存失败：" + (e as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -252,6 +289,16 @@ export function SecretsTab({ taskId }: { taskId: string }) {
                       size="icon-sm"
                       variant="ghost"
                       disabled={busy}
+                      onClick={() => openEdit(s)}
+                      aria-label={`编辑凭据 ${s.label || s.id}`}
+                      title="编辑"
+                    >
+                      <PencilIcon />
+                    </Button>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      disabled={busy}
                       onClick={() => setRemoveTarget(s)}
                       aria-label={`删除凭据 ${s.label || s.id}`}
                       title="删除"
@@ -371,7 +418,10 @@ export function SecretsTab({ taskId }: { taskId: string }) {
             id="export-plaintext"
             checked={exportPlaintext}
             disabled={savingExportPlaintext}
-            onCheckedChange={(v) => void toggleExportPlaintext(!!v)}
+            onCheckedChange={(v) => {
+              if (v) setConfirmExportOpen(true);
+              else void applyExportPlaintext(false);
+            }}
           />
         </CardContent>
       </Card>
@@ -469,6 +519,76 @@ export function SecretsTab({ taskId }: { taskId: string }) {
         </div>
         {auditContent}
       </Card>
+
+      <AlertDialog open={confirmExportOpen} onOpenChange={(open) => !open && setConfirmExportOpen(false)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>开启「复制/下载包含明文凭据」？</AlertDialogTitle>
+            <AlertDialogDescription>
+              开启后，本任务漏洞详情页复制摘要、证据、详细报告及下载报告时会把 secret_ref
+              展开为凭据明文，请确认仅用于授权复测。页面展示仍保持脱敏/占位，可随时关闭。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void confirmEnableExport()} disabled={savingExportPlaintext}>
+              {savingExportPlaintext ? <Spinner data-icon="inline-start" /> : null}
+              确认开启
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <Dialog open={!!editTarget} onOpenChange={(open) => !open && setEditTarget(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>编辑凭据 · #{editTarget?.id}</DialogTitle>
+            <DialogDescription>可修改名称、类型与账号；密码/密钥明文不支持修改。</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="edit-secret-label">名称</Label>
+              <Input
+                id="edit-secret-label"
+                className="h-8 text-sm"
+                value={editLabel}
+                onChange={(e) => setEditLabel(e.target.value)}
+                disabled={busy}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="edit-secret-kind">类型</Label>
+              <Input
+                id="edit-secret-kind"
+                className="h-8 text-sm"
+                value={editKind}
+                onChange={(e) => setEditKind(e.target.value)}
+                disabled={busy}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="edit-secret-username">账号（明文展示）</Label>
+              <Input
+                id="edit-secret-username"
+                className="h-8 text-sm"
+                autoComplete="off"
+                value={editUsername}
+                onChange={(e) => setEditUsername(e.target.value)}
+                disabled={busy}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditTarget(null)} disabled={busy}>
+              取消
+            </Button>
+            <Button onClick={() => void saveEdit()} disabled={busy}>
+              {busy ? <Spinner data-icon="inline-start" /> : null}
+              保存
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog open={!!removeTarget} onOpenChange={(open) => !open && setRemoveTarget(null)}>
         <AlertDialogContent>

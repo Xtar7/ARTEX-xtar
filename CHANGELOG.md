@@ -13,6 +13,9 @@
 - **凭据库（secrets）**：AES-256-GCM 加密存储（密钥在系统设置页管理）、掩码列表、`reveal` 与 `use_secret` 使用审计；worker 新增 `list_secrets` / `store_secret` / `use_secret` 工具，`use_secret` 由服务端代发请求（`{{secret}}` 占位），只返回脱敏回执，并限制目标 host 必须是本任务已登记资产、禁止跟随重定向；`store_secret` 入参在 activity 中脱敏。任务详情新增「凭据」Tab。
 - **任务级「导出包含明文凭据」开关**：任务详情「凭据」Tab 新增开关（`tasks.export_plaintext`，默认关闭，仅对本任务生效）。开启后，本任务漏洞详情页复制摘要 / 证据 / 详细报告及下载报告时由服务端把 `secret_ref:#N` 展开为凭据明文（`POST /api/exploration/findings/{id}/export-text`），页面展示仍保持脱敏 / 占位，导出不写审计；漏洞详情页显示「复制/下载含明文」徽标。
 - **凭据支持账号（username）**：`secrets` 新增 `username` 列（明文展示，便于与密码/密钥对应；密码/密钥仍只存密文、列表只回掩码）。手动录入表单新增「账号」字段，凭据列表新增「账号」列，查看明文弹窗同时显示账号；worker `store_secret` / `list_secrets` 支持 `username`，`use_secret` 新增 `{{username}}` 占位符（与 `{{secret}}` 可同时使用，未填账号时使用该占位符会明确报错）；同值去重命中旧记录时自动补填账号。
+- **凭据 `use_secret` 支持 `{{basic_auth}}`**：服务端按 `base64(账号:密码)` 生成 HTTP Basic 凭据（需凭据填写账号），回执中的密码与 base64 串均脱敏为 `secret_ref:#id`；凭据 `PATCH /api/secrets/{id}` 支持修改 `username`，凭据 Tab 新增「编辑」按钮（名称/类型/账号）。
+- **发现页导出与漏洞详情补充漏洞 URL**：发现页导出的汇总 Markdown、单条 Markdown、CSV、JSON 均增加漏洞 URL（主实例 endpoint，缺省回退 `norm_path`）；漏洞详情页右栏新增「漏洞 URL」行与复制按钮。
+- **明文导出开关开启前二次确认**：打开「漏洞详情复制/下载包含明文凭据」开关时先弹确认框，关闭仍直接生效。
 - **显式清理凭据审计**：凭据 Tab 审计区新增「清理历史」按钮（`DELETE /api/tasks/{id}/secrets/reveals`），二次确认后删除本任务全部查看/代发明细审计，凭据本身保留；删除任务时会显式清理该任务的凭据与审计记录（不依赖外键级联）。
 - **漏洞族 finding 上限（`max_findings_per_family`）真正生效**：新建 finding 时按「同任务同族」统计（族键优先继承关联意图的 `family_key`，取不到时退化为 `root_cause` 标签，存入 `findings.family_key`）；查重未命中且已达上限时拒绝新建（`force_new` 同样受约束），提示改用 `append_finding_instance` 追加实例或合并到已有漏洞。默认值调整为 0（不限制），可在系统设置按需开启；`family_stats` 的 finding 计数改按 `findings.family_key` 统计（旧数据回退原 `root_cause_sig` 近似）。
 
@@ -35,6 +38,8 @@
 - 凭据 Tab 的「漏洞详情复制/下载包含明文凭据」开关图标改为随状态切换：关闭时为置灰的闭眼图标，开启时为琥珀色睁眼图标。
 - 任务总览：列表折叠统一为与「测试范围」一致的规则——目标管理、操作约束、任务级资产拦截/允许、LLM Token 用量、漏洞族均超过 6 条才折叠（渐隐遮罩 + 展开其余 N 条/收起）；「漏洞族」卡片上移到「测试范围」之后、「心跳与运行状态」之前。
 - 任务「报告」Tab：每条漏洞按「漏洞 URL（主实例 endpoint / 归一化路径）→ 概述 → 发现/复现步骤【POC】」格式输出；页头新增「刷新」按钮，按当前数据重新请求并渲染报告（不调用 LLM）。
+- **`use_secret` 请求结束关闭空闲连接**：每次代发请求使用独立 `http.Transport`，结束后 `CloseIdleConnections()`，避免长期运行累积空闲连接/goroutine。
+- **漏洞族配额锁改为进程内分片互斥锁**：`WithFamilyQuotaLock` 不再持有数据库事务连接再在回调里取连接池连接，改为按 `(exploration_id, family_key)` 分片的进程内互斥锁（带引用计数回收），消除并发 `add_intent` 时耗尽 `maxOpenConns` 的风险。
 - **清理孤儿代码**：移除不可达的 `agent/goals.go:DecomposeGoals`、`db/nkey.go` 中未使用的键生成函数、`enrich.isBlank`、`db.FindingIDByNodeID`，以及前端 `api.ts` 中 15 个无调用方的客户端方法；`deleteTaskFiles`、`sidequestion.BuildRequest`、`guard.New` 仍被测试引用，保留。
 
 ### 执行计划（定时任务）

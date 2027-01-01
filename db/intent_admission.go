@@ -1,12 +1,13 @@
 package db
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // 漏洞族软配额（docs/spec-dedupe-family-secrets.md §2）：
@@ -173,26 +174,55 @@ func FormatFindingFamilyQuotaRejection(existingID int64, familyKey string, maxFi
 	return fmt.Sprintf("family_quota: 同任务同族 %q 已有 %d 个漏洞，已达 max_findings_per_family=%d 上限；请改用 append_finding_instance 追加实例或合并到已有漏洞，确需放开请在系统设置调大该上限（0=不限）", familyKey, count, maxFindings)
 }
 
-// WithFamilyQuotaLock 用 advisory xact lock 串行化同一 exploration 同一 family_key 的
-// 「检查配额 → 创建意图」临界区，避免并发 add_intent 同时通过检查而超出配额。
-// 锁由独立事务持有到 fn 结束（fn 内部走连接池的写入在锁释放前提交），familyKey 为空直接执行。
+// WithFamilyQuotaLock 串行化同一 exploration 同一 family_key 的「检查配额 → 创建意图」临界区，
+// 避免并发 add_intent 同时通过检查而超出配额。familyKey 为空直接执行。
+//
+// 使用进程内按 (exploration_id, family_key) 分片的互斥锁，不再占用数据库事务连接：
+// 旧实现持有一个事务连接再在 fn 内走连接池执行查询/写入，并发高时可能耗尽
+// maxOpenConns（32）导致自锁/超时。本服务是单进程内存态（任务/worker 都在进程内），
+// 不存在多实例共享同一数据库的部署形态，因此进程内锁足以覆盖并发。
 func (s *ExplorationStore) WithFamilyQuotaLock(familyKey string, fn func() error) error {
 	familyKey = strings.TrimSpace(familyKey)
 	if familyKey == "" {
 		return fn()
 	}
-	tx, err := s.db.BeginTx(context.Background(), nil)
-	if err != nil {
-		return err
+	unlock := lockFamilyQuota(s.expID, familyKey)
+	defer unlock()
+	return fn()
+}
+
+type familyLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	familyLockMu sync.Mutex
+	familyLocks  = map[string]*familyLockEntry{}
+)
+
+// lockFamilyQuota 取 (expID, familyKey) 对应的互斥锁；返回的 unlock 释放并在无等待者时回收条目。
+func lockFamilyQuota(expID int64, familyKey string) func() {
+	key := strconv.FormatInt(expID, 10) + "|" + familyKey
+	familyLockMu.Lock()
+	e := familyLocks[key]
+	if e == nil {
+		e = &familyLockEntry{}
+		familyLocks[key] = e
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op after Commit
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext($1))`, fmt.Sprintf("artex:family:%d:%s", s.expID, familyKey)); err != nil {
-		return err
+	e.refs++
+	familyLockMu.Unlock()
+
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		familyLockMu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(familyLocks, key)
+		}
+		familyLockMu.Unlock()
 	}
-	if err := fn(); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 // FamilyStat 是 graph_overview.family_stats 的单族统计。

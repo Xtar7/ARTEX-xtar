@@ -155,13 +155,17 @@ func TestSecretsCRUD(t *testing.T) {
 	if err := d.MarkSecretUsed(ctx, tk.ID, sec.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	upd, err := d.UpdateSecret(ctx, tk.ID, sec.ID, nil, nil, nil)
+	upd, err := d.UpdateSecret(ctx, tk.ID, sec.ID, nil, nil, nil, nil)
 	if err != nil || upd.VerifyStatus != "used_ok" {
 		t.Fatalf("verify_status not updated: %+v %v", upd, err)
 	}
 	newLabel := "新名称"
-	if upd, err = d.UpdateSecret(ctx, tk.ID, sec.ID, &newLabel, nil, nil); err != nil || upd.Label != newLabel {
+	if upd, err = d.UpdateSecret(ctx, tk.ID, sec.ID, &newLabel, nil, nil, nil); err != nil || upd.Label != newLabel {
 		t.Fatalf("update label: %+v %v", upd, err)
+	}
+	newUsername := "alice2@corp.example"
+	if upd, err = d.UpdateSecret(ctx, tk.ID, sec.ID, nil, nil, &newUsername, nil); err != nil || upd.Username != newUsername {
+		t.Fatalf("update username: %+v %v", upd, err)
 	}
 	// 删除凭据：密文与掩码移除，但审计记录留存（可按任务列出、显示名称快照与已删除标记）
 	ok, err := d.DeleteSecret(ctx, tk.ID, sec.ID)

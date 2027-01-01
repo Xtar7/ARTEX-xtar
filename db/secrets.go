@@ -565,8 +565,8 @@ func (d *DB) GetSecretValue(ctx context.Context, key []byte, taskID, id int64) (
 	return value, &s, nil
 }
 
-// UpdateSecret 只改 label/kind/verify_status（不改 value）。
-func (d *DB) UpdateSecret(ctx context.Context, taskID, id int64, label, kind, verifyStatus *string) (*Secret, error) {
+// UpdateSecret 只改 label/kind/username/verify_status（不改 value）。
+func (d *DB) UpdateSecret(ctx context.Context, taskID, id int64, label, kind, username, verifyStatus *string) (*Secret, error) {
 	if verifyStatus != nil {
 		switch *verifyStatus {
 		case "unused", "used_ok", "used_failed":
@@ -574,18 +574,21 @@ func (d *DB) UpdateSecret(ctx context.Context, taskID, id int64, label, kind, ve
 			return nil, fmt.Errorf("无效的 verify_status: %q", *verifyStatus)
 		}
 	}
-	var l, k, v any
+	var l, k, u, v any
 	if label != nil {
 		l = strings.TrimSpace(*label)
 	}
 	if kind != nil {
 		k = strings.TrimSpace(*kind)
 	}
+	if username != nil {
+		u = strings.TrimSpace(*username)
+	}
 	if verifyStatus != nil {
 		v = *verifyStatus
 	}
-	res, err := d.ExecContext(ctx, `UPDATE secrets SET label=COALESCE($3,label), kind=COALESCE($4,kind), verify_status=COALESCE($5,verify_status)
-WHERE id=$1 AND task_id=$2`, id, taskID, l, k, v)
+	res, err := d.ExecContext(ctx, `UPDATE secrets SET label=COALESCE($3,label), kind=COALESCE($4,kind), username=COALESCE($5,username), verify_status=COALESCE($6,verify_status)
+WHERE id=$1 AND task_id=$2`, id, taskID, l, k, u, v)
 	if err != nil {
 		return nil, err
 	}

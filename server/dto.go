@@ -331,6 +331,7 @@ type FindingDTO struct {
 	// 查重/实例（docs/spec-dedupe-family-secrets.md §1.5）
 	RootCauseSig   string               `json:"root_cause_sig,omitempty"`
 	NormPath       string               `json:"norm_path,omitempty"`
+	Endpoint       string               `json:"endpoint,omitempty"`
 	DupOf          string               `json:"dup_of,omitempty"`
 	DupState       string               `json:"dup_state,omitempty"`
 	InstancesCount int                  `json:"instances_count,omitempty"`
@@ -488,7 +489,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		TS:        rfc3339(f.CreatedAt),
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
-	d.RootCauseSig, d.NormPath, d.DupState, d.InstancesCount = f.RootCauseSig, f.NormPath, f.DupState, f.InstancesCount
+	d.RootCauseSig, d.NormPath, d.Endpoint, d.DupState, d.InstancesCount = f.RootCauseSig, f.NormPath, f.Endpoint, f.DupState, f.InstancesCount
 	if f.DupOf != nil {
 		d.DupOf = i64s(*f.DupOf)
 	}
